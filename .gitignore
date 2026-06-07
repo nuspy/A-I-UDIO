@@ -19,10 +19,18 @@ ptt-supervisor.log
 node_modules/
 dist/
 dist-ssr/
+*.tsbuildinfo
 *.local
 
-# --- Capacitor / Android generati ---
-app/android/
+# --- Capacitor / Android: si traccia il progetto nativo, si ignorano gli artefatti ---
+app/android/.gradle/
+app/android/build/
+app/android/app/build/
+app/android/local.properties
+app/android/.idea/
+app/android/captures/
+app/android/app/src/main/assets/public/
+app/android/app/src/main/assets/capacitor.config.json
 app/ios/
 app/.gradle/
 app/.capacitor/

@@ -7,6 +7,7 @@
  * - CONTINUO (drag-up): si fa partire subito un turno "continuous" e si
  *   streamma dal vivo; il backend chiude da solo sulla pausa (come Shift+F1).
  */
+import { toast } from "sonner";
 import { GatewayClient, type TurnMode } from "./gateway";
 import { MicCapture, AudioPlayer } from "./audio";
 import { useChat } from "@/store/chat";
@@ -56,7 +57,7 @@ export class VoiceController {
       },
       onError: (m) => {
         useChat.getState().setPhase("idle");
-        import("sonner").then(({ toast }) => toast.error(m));
+        toast.error(m);
       },
     });
     await this.gw.connect();
@@ -67,7 +68,7 @@ export class VoiceController {
     try {
       await this.ensureConnected();
     } catch (e: any) {
-      import("sonner").then(({ toast }) => toast.error("Connessione fallita"));
+      toast.error("Connessione fallita");
       return;
     }
     this.buffer = [];
