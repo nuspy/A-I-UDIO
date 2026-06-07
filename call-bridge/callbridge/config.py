@@ -1,0 +1,166 @@
+"""Configurazione del call-bridge.
+
+I valori si possono sovrascrivere con un file JSON (`config.json` accanto a
+`main.py`) o con variabili d'ambiente `CALLBRIDGE_*`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, asdict, fields
+from pathlib import Path
+
+
+@dataclass
+class Config:
+    # --- App Android di controllo ---
+    phone_host: str = "192.168.1.50"       # IP del telefono sulla LAN
+    phone_port: int = 8080
+    # Deve combaciare con ControlService.AUTH_TOKEN lato Android.
+    auth_token: str = "change-me-shared-token"
+
+    # --- Audio HFP (endpoint Bluetooth del telefono su Windows) ---
+    # None = autodetect (cerca "Hands-Free HF Audio" del telefono target).
+    hfp_input_device: int | None = None    # downlink: voce dell'interlocutore
+    hfp_output_device: int | None = None   # uplink: voce sintetizzata da iniettare
+    sample_rate: int = 16000               # 16k (mSBC wideband); fallback 8k
+    block_ms: int = 100                    # dimensione blocco audio
+
+    # --- Handy esteso (motore STT/TTS, su host Windows) ---
+    handy_host: str = "127.0.0.1"
+    handy_port: int = 8720                 # porta API di Handy (HANDY_API_PORT)
+
+    # --- Server di controllo dell'orchestrator ---
+    # L'orchestrator e' SERVER per i comandi da Hermes e per le chiamate in uscita.
+    control_host: str = "127.0.0.1"
+    control_port: int = 8770
+    control_auth_token: str = "change-me-control-token"
+
+    # --- Default di chiamata ---
+    default_voice: str = "if_sara"
+    default_lang: str = "it"
+    default_stt_model: str | None = None   # None = usa il modello di default di Handy
+
+    # --- Push-to-talk utente (Task #12) ---
+    # Registra la hotkey globale nell'orchestrator. Lascia False se la
+    # combinazione e' gia' posseduta da un altro programma (es. Handy ha gia'
+    # registrato Ctrl+Space): evita il conflitto di registrazione.
+    push_to_talk_enabled: bool = True
+    # Hotkey half-duplex: durante il TTS il microfono viene ignorato (no eco
+    # con le casse). Hotkey full-duplex: ascolta sempre (ideale con le cuffie).
+    push_to_talk_hotkey: str = "shift+f1"            # agente completo, casse (half-duplex)
+    push_to_talk_hotkey_fullduplex: str = "shift+f2"  # agente completo, cuffie (full-duplex)
+    push_to_talk_hotkey_limited: str = "shift+f3"     # modello limitato (simulazione chiamate)
+    # Pausa di silenzio (s) che chiude il turno parlato in half-duplex: gli
+    # spezzoni STT separati da meno di tanto vengono uniti in un solo enunciato.
+    ptt_turn_pause_s: float = 1.5
+    # Pausa post-TTS (s): dopo che il TTS ha finito di parlare, il microfono
+    # resta MUTO per questo tempo. Aspetta che l'eco del TTS si spenga
+    # completamente dalle casse prima di riattivare il mic.
+    ptt_post_tts_pause_s: float = 1.0
+    # Warmup di ascolto (s): dopo la pausa post-TTS, il microfono viene
+    # riattivato (audio va allo STT) ma il brain SCARTA gli enunciati per
+    # questo tempo. Serve a: 1) far calibrare lo STT sul rumore di fondo
+    # reale 2) catturare eventuali residui di eco 3) evitare falsi trigger.
+    # Il primo enunciato valido viene accettato solo dopo questo periodo.
+    ptt_listen_warmup_s: float = 0.8
+    # Device audio per il push-to-talk: None = device di default dell'OS.
+    ptt_input_device: int | None = None
+    ptt_output_device: int | None = None
+
+    # --- Hermes ---
+    # Hermes e' SERVER per le chiamate (vedi skill/SKILL.md per la spec).
+    # L'orchestrator chiama: /incoming-call, /outgoing-call, /utterance (SSE),
+    # /call-ended, /health su hermes_base_url.
+    hermes_base_url: str = "http://127.0.0.1:8780"
+    hermes_mode: str = "stub"              # "stub" = no-op locale | "http" = HermesClient
+
+    # --- Agente Hermes COMPLETO via ACP (con tool/azioni) ---
+    # Per la voce interna (F1/F2) e le chiamate vere: dialogo col full agent.
+    # L'orchestrator lancia `hermes acp` in WSL e parla JSON-RPC su stdio.
+    acp_enabled: bool = True
+    acp_wsl_distro: str = "Ubuntu"
+    # Comando eseguito in WSL (login shell). `--accept-hooks` auto-approva i
+    # hook shell (autonomia). Aggiungere `-m MODEL --provider PROVIDER` se serve
+    # forzare il modello/provider (es. LM Studio locale).
+    acp_wsl_command: str = (
+        "cd /home/ataini && exec /home/ataini/.hermes/hermes-agent/venv/bin/python "
+        "-m hermes_cli.main acp --accept-hooks"
+    )
+    acp_cwd: str = "/home/ataini"          # cwd passato a session/new
+    # Avvio di `hermes acp` lento (carica tool/MCP, anche server MCP che falliscono
+    # in retry): timeout di init generoso.
+    acp_init_timeout_s: float = 240.0
+    acp_response_timeout_s: float = 300.0  # tetto attesa risposta (ricerche lunghe)
+    # Istruzione iniettata nel prompt vocale: l'agente deve rispondere SOLO con
+    # testo (l'audio lo genera l'orchestratore via Handy/Kokoro), niente tool TTS.
+    acp_voice_preamble: str = (
+        "[Contesto: stai parlando a voce con l'utente tramite un sistema esterno "
+        "che converte il tuo TESTO in audio. Rispondi SOLO con testo da leggere "
+        "ad alta voce, in modo breve e naturale. NON usare strumenti di sintesi "
+        "vocale/TTS.]\n\n"
+    )
+
+    # --- Turn-taking / barge-in (Task #7) ---
+    # Se l'interlocutore parla mentre il TTS sta suonando, la risposta in corso
+    # viene interrotta. L'energia minima (RMS, audio float32) per considerare
+    # l'audio "voce" e non eco residua del TTS.
+    barge_in_enabled: bool = True
+    barge_in_energy_threshold: float = 0.02
+
+    # --- Voice gateway per l'app Android (Task #20) ---
+    # WebSocket che riceve audio dall'app remota (via Tailscale/LAN), fa
+    # STT -> Hermes -> TTS e rimanda testo+audio. Un turno per volta.
+    gateway_enabled: bool = True
+    gateway_host: str = "0.0.0.0"          # 0.0.0.0 per essere raggiungibile via Tailscale
+    gateway_port: int = 8771
+    gateway_auth_token: str = "change-me-control-token"  # token condiviso con l'app
+
+    # --- Comportamento ---
+    poll_status_interval_s: float = 1.0    # frequenza polling /status del telefono
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str] | None = None) -> "Config":
+        cfg = cls()
+        # 1) file JSON
+        json_path = Path(path) if path else Path(__file__).resolve().parents[1] / "config.json"
+        if json_path.exists():
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            for f in fields(cls):
+                if f.name in data:
+                    setattr(cfg, f.name, data[f.name])
+        # 2) variabili d'ambiente (priorita' massima)
+        for f in fields(cls):
+            env = os.environ.get(f"CALLBRIDGE_{f.name.upper()}")
+            if env is not None:
+                current = getattr(cfg, f.name)
+                if isinstance(current, bool):
+                    setattr(cfg, f.name, env.lower() in ("1", "true", "yes"))
+                elif isinstance(current, int) or (current is None and f.name.endswith("device")):
+                    setattr(cfg, f.name, int(env))
+                elif isinstance(current, float):
+                    setattr(cfg, f.name, float(env))
+                else:
+                    setattr(cfg, f.name, env)
+        return cfg
+
+    def base_url(self) -> str:
+        return f"http://{self.phone_host}:{self.phone_port}"
+
+    def handy_base_url(self) -> str:
+        return f"http://{self.handy_host}:{self.handy_port}"
+
+    def handy_stt_url(self) -> str:
+        return f"ws://{self.handy_host}:{self.handy_port}/stt/stream"
+
+    def handy_tts_url(self) -> str:
+        return f"ws://{self.handy_host}:{self.handy_port}/tts/stream"
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+    def save(self, path: str | os.PathLike[str] | None = None) -> None:
+        """Scrive la configurazione corrente su file JSON."""
+        json_path = Path(path) if path else Path(__file__).resolve().parents[1] / "config.json"
+        json_path.write_text(json.dumps(self.as_dict(), indent=2), encoding="utf-8")

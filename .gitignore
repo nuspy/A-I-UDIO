@@ -1,0 +1,39 @@
+# --- Python (call-bridge / skill) ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# --- Log e runtime ---
+*.log
+*.out
+serve.log*
+ptt*.log
+ptt.out
+gateway.log
+gateway.out
+install-service.log
+ptt-supervisor.log
+
+# --- Node / web app ---
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# --- Capacitor / Android generati ---
+app/android/
+app/ios/
+app/.gradle/
+app/.capacitor/
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# --- Eventuali segreti locali ---
+*.pem
+*.key
+.env
