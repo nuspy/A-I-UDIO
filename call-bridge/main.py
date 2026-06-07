@@ -6,7 +6,8 @@ Comandi:
   python main.py call <numero>  chiama un numero e avvia la conversazione
   python main.py answer         attende una chiamata in arrivo e risponde
   python main.py serve          avvia il server di controllo (API per Hermes/skill)
-  python main.py ptt            avvia solo il push-to-talk (hotkey, dialogo con Hermes)
+  python main.py ptt            push-to-talk (hotkey) + voice gateway per l'app Android
+  python main.py gateway        avvia solo il voice gateway (WebSocket per l'app Android)
 
 STT/TTS sono i client WebSocket reali verso Handy. Hermes e' reale
 (`HermesClient`, HTTP/SSE verso `hermes_base_url`) se `config.hermes_mode ==
@@ -105,6 +106,24 @@ def _cmd_ptt(cfg: Config) -> None:
         brain_limited = HermesClient(cfg)
     else:
         brain_limited = StubHermes()
+
+    # Voice gateway per l'app Android: parte insieme al PTT (stesso processo,
+    # thread daemon) cosi' e' sempre attivo quando l'app principale e' attiva
+    # ed e' supervisionato/riavviato insieme da run-ptt.ps1. Non usa
+    # hotkey/overlay/audio locale: dialoga solo via WebSocket con Handy/Hermes.
+    if cfg.gateway_enabled:
+        import threading
+
+        from callbridge.voice_gateway import run_gateway
+
+        def _gateway_thread() -> None:
+            try:
+                run_gateway(cfg)
+            except Exception as e:  # noqa: BLE001 - non far cadere il PTT
+                log.error("Voice gateway terminato con errore: %s", e)
+
+        threading.Thread(target=_gateway_thread, name="voice-gateway", daemon=True).start()
+        log.info("Voice gateway avviato (ws://%s:%d)", cfg.gateway_host, cfg.gateway_port)
 
     # L'overlay (tkinter) DEVE girare sul thread principale: lo creiamo qui e
     # cediamo il thread principale al suo mainloop. Le hotkey/sessioni girano
