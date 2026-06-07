@@ -8,6 +8,7 @@ Comandi:
   python main.py serve          avvia il server di controllo (API per Hermes/skill)
   python main.py ptt            push-to-talk (hotkey) + voice gateway per l'app Android
   python main.py gateway        avvia solo il voice gateway (WebSocket per l'app Android)
+  python main.py all            ISTANZA UNICA: control server + gateway + push-to-talk
 
 STT/TTS sono i client WebSocket reali verso Handy. Hermes e' reale
 (`HermesClient`, HTTP/SSE verso `hermes_base_url`) se `config.hermes_mode ==
@@ -83,16 +84,16 @@ def _cmd_serve(cfg: Config) -> None:
     run_server(cfg)
 
 
-def _cmd_ptt(cfg: Config) -> None:
+def _build_brains(cfg: Config, log: logging.Logger):
+    """Crea (brain_full, brain_limited) per il push-to-talk.
+
+    - COMPLETO (F1/F2): agente Hermes via ACP (tool/azioni) se abilitato,
+      altrimenti il modello scelto da hermes_mode.
+    - LIMITATO (F3, simulazione telefonate): phone server HTTP / stub.
+    """
     from callbridge.acp_client import AcpAgentClient
     from callbridge.hermes_client import HermesClient
-    from callbridge.ptt import PushToTalkManager
-    from callbridge.ptt_overlay import BrainOverlay
 
-    log = logging.getLogger("callbridge")
-
-    # Cervello COMPLETO (F1/F2): agente Hermes via ACP (con tool/azioni), se
-    # abilitato; altrimenti fallback al modello scelto da hermes_mode.
     if cfg.acp_enabled:
         log.info("Push-to-talk: agente completo via ACP (%s)", cfg.acp_wsl_distro)
         brain_full = AcpAgentClient(cfg)
@@ -101,33 +102,36 @@ def _cmd_ptt(cfg: Config) -> None:
     else:
         brain_full = StubHermes()
 
-    # Cervello LIMITATO (F3, simulazione telefonate): phone server / stub.
-    if cfg.hermes_mode == "http":
-        brain_limited = HermesClient(cfg)
-    else:
-        brain_limited = StubHermes()
+    brain_limited = HermesClient(cfg) if cfg.hermes_mode == "http" else StubHermes()
+    return brain_full, brain_limited
 
-    # Voice gateway per l'app Android: parte insieme al PTT (stesso processo,
-    # thread daemon) cosi' e' sempre attivo quando l'app principale e' attiva
-    # ed e' supervisionato/riavviato insieme da run-ptt.ps1. Non usa
-    # hotkey/overlay/audio locale: dialoga solo via WebSocket con Handy/Hermes.
-    if cfg.gateway_enabled:
-        import threading
 
-        from callbridge.voice_gateway import run_gateway
+def _start_gateway_thread(cfg: Config, log: logging.Logger) -> None:
+    """Avvia il voice gateway (app Android) in un thread daemon, se abilitato."""
+    if not cfg.gateway_enabled:
+        return
+    import threading
 
-        def _gateway_thread() -> None:
-            try:
-                run_gateway(cfg)
-            except Exception as e:  # noqa: BLE001 - non far cadere il PTT
-                log.error("Voice gateway terminato con errore: %s", e)
+    from callbridge.voice_gateway import run_gateway
 
-        threading.Thread(target=_gateway_thread, name="voice-gateway", daemon=True).start()
-        log.info("Voice gateway avviato (ws://%s:%d)", cfg.gateway_host, cfg.gateway_port)
+    def _run() -> None:
+        try:
+            run_gateway(cfg)
+        except Exception as e:  # noqa: BLE001 - non far cadere il processo
+            log.error("Voice gateway terminato con errore: %s", e)
 
-    # L'overlay (tkinter) DEVE girare sul thread principale: lo creiamo qui e
-    # cediamo il thread principale al suo mainloop. Le hotkey/sessioni girano
-    # su thread separati e aggiornano solo lo stato dell'overlay.
+    threading.Thread(target=_run, name="voice-gateway", daemon=True).start()
+    log.info("Voice gateway avviato (ws://%s:%d)", cfg.gateway_host, cfg.gateway_port)
+
+
+def _run_ptt_mainloop(cfg: Config, log: logging.Logger) -> None:
+    """PTT ricco (overlay + F1/F2/F3) sul thread principale (bloccante)."""
+    from callbridge.ptt import PushToTalkManager
+    from callbridge.ptt_overlay import BrainOverlay
+
+    brain_full, brain_limited = _build_brains(cfg, log)
+    # L'overlay (tkinter) DEVE girare sul thread principale: gli prendiamo il
+    # mainloop. Hotkey/sessioni girano su thread separati e aggiornano lo stato.
     overlay = BrainOverlay()
     manager = PushToTalkManager(cfg, brain_full, brain_limited, overlay=overlay)
     manager.start()
@@ -139,6 +143,40 @@ def _cmd_ptt(cfg: Config) -> None:
     except KeyboardInterrupt:
         print("\nInterrotto dall'utente.")
         manager.stop()
+
+
+def _cmd_ptt(cfg: Config) -> None:
+    """Solo voce: push-to-talk + voice gateway (senza control server)."""
+    log = logging.getLogger("callbridge")
+    _start_gateway_thread(cfg, log)
+    _run_ptt_mainloop(cfg, log)
+
+
+def _cmd_all(cfg: Config) -> None:
+    """Istanza unica: control server (chiamate) + voice gateway (app) + PTT.
+
+    Tutto nello stesso processo, in sessione utente (il PTT richiede hotkey,
+    audio e overlay). Il control server gira in un thread (Flask), con il suo
+    PTT interno disattivato (`start_ptt=False`) per non duplicare le hotkey;
+    il gateway in un altro thread; il PTT ricco prende il thread principale.
+    """
+    import threading
+
+    from callbridge.control_server import run_server
+
+    log = logging.getLogger("callbridge")
+
+    def _serve() -> None:
+        try:
+            run_server(cfg, start_ptt=False)
+        except Exception as e:  # noqa: BLE001 - non far cadere il processo
+            log.error("Control server terminato con errore: %s", e)
+
+    threading.Thread(target=_serve, name="control-server", daemon=True).start()
+    log.info("Control server avviato (http://%s:%d)", cfg.control_host, cfg.control_port)
+
+    _start_gateway_thread(cfg, log)
+    _run_ptt_mainloop(cfg, log)
 
 
 def main() -> None:
@@ -153,6 +191,7 @@ def main() -> None:
     sub.add_parser("serve", help="avvia il server di controllo dell'orchestrator")
     sub.add_parser("ptt", help="avvia solo il push-to-talk (hotkey)")
     sub.add_parser("gateway", help="avvia il voice gateway per l'app Android (WebSocket)")
+    sub.add_parser("all", help="istanza unica: control server + voice gateway + push-to-talk")
     args = parser.parse_args()
 
     cfg = Config.load()
@@ -172,6 +211,8 @@ def main() -> None:
     elif args.cmd == "gateway":
         from callbridge.voice_gateway import run_gateway
         run_gateway(cfg)
+    elif args.cmd == "all":
+        _cmd_all(cfg)
 
 
 if __name__ == "__main__":

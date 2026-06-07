@@ -146,7 +146,11 @@ def create_app(config: Config, bridge: CallBridge | None = None) -> Flask:
     return app
 
 
-def run_server(config: Config, bridge: CallBridge | None = None) -> None:
+def run_server(
+    config: Config,
+    bridge: CallBridge | None = None,
+    start_ptt: bool = True,
+) -> None:
     """Avvia il server di controllo, il watcher delle chiamate in arrivo e il
     push-to-talk (bloccante).
 
@@ -154,6 +158,10 @@ def run_server(config: Config, bridge: CallBridge | None = None) -> None:
     in base a `config.hermes_mode`:
       - `"http"`  -> `HermesClient` verso `hermes_base_url` (vedi skill/SKILL.md)
       - altro     -> `StubHermes` (eco locale, utile per i test)
+
+    `start_ptt=False` quando il push-to-talk "ricco" (overlay, F1/F2/F3, ACP)
+    e' gestito altrove nello stesso processo (vedi `main.py all`): evita la
+    doppia registrazione delle hotkey.
     """
     if bridge is None:
         if config.hermes_mode == "http":
@@ -166,10 +174,12 @@ def run_server(config: Config, bridge: CallBridge | None = None) -> None:
     # Mentre il server e' attivo, l'orchestrator vigila anche sulle chiamate
     # in arrivo (le accetta e le gestisce in autonomia — Task #11)
     bridge.start_incoming_watcher()
-    # ...e (se abilitato) sulla hotkey push-to-talk per il dialogo diretto
-    # utente <-> Hermes. Disabilitato quando la combinazione e' gia' registrata
-    # da un altro programma (es. Handy possiede Ctrl+Space).
-    if config.push_to_talk_enabled:
+    # ...e (se abilitato e non gestito altrove) sulla hotkey push-to-talk per il
+    # dialogo diretto utente <-> Hermes. Disabilitato quando la combinazione e'
+    # gia' registrata da un altro programma (es. Handy possiede Ctrl+Space).
+    if not start_ptt:
+        log.info("Push-to-talk gestito esternamente (start_ptt=False)")
+    elif config.push_to_talk_enabled:
         PushToTalkManager(config, bridge.hermes).start()
     else:
         log.info("Push-to-talk disabilitato (push_to_talk_enabled=false)")

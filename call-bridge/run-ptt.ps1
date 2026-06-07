@@ -1,8 +1,9 @@
-# Supervisore del push-to-talk callAPIcall.
-# Riavvia `main.py ptt` all'infinito (auto-restart su crash/uscita).
-# DEVE girare nella SESSIONE UTENTE (non come servizio sessione 0): il PTT usa
-# hotkey globali, device audio e l'overlay tkinter, che un servizio non ha.
-# Lanciato all'accesso dalla chiave Run HKCU "callAPIcall-PTT", finestra nascosta.
+# Supervisore dell'istanza unica callAPIcall.
+# Riavvia `main.py all` all'infinito (auto-restart su crash/uscita): control
+# server (chiamate) + voice gateway (app Android) + push-to-talk, nello stesso
+# processo. DEVE girare nella SESSIONE UTENTE (non come servizio sessione 0): il
+# PTT usa hotkey globali, device audio e l'overlay tkinter, che un servizio non
+# ha. Lanciato all'accesso dalla chiave Run HKCU "callAPIcall-PTT", finestra nascosta.
 
 $ErrorActionPreference = 'Continue'
 $dir  = 'C:\Projects\callAPIcall\call-bridge'
@@ -13,10 +14,10 @@ $err  = Join-Path $dir 'ptt.log'
 
 while ($true) {
     $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    Add-Content -Path $life -Value "[$ts] avvio PTT (main.py ptt)"
+    Add-Content -Path $life -Value "[$ts] avvio istanza unica (main.py all)"
     try {
         $p = Start-Process -FilePath $py `
-            -ArgumentList 'main.py', 'ptt' `
+            -ArgumentList 'main.py', 'all' `
             -WorkingDirectory $dir `
             -WindowStyle Hidden `
             -RedirectStandardOutput $out `
