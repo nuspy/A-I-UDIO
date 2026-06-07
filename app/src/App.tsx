@@ -4,9 +4,11 @@ import { Settings as SettingsIcon, Trash2, Wifi, WifiOff } from "lucide-react";
 import { toast } from "sonner";
 import { ChatView } from "@/components/ChatView";
 import { TalkButton } from "@/components/TalkButton";
+import { OutputSelector } from "@/components/OutputSelector";
 import { SettingsSheet } from "@/components/SettingsSheet";
 import { VoiceController } from "@/lib/controller";
 import { loadSettings, saveSettings, type AppSettings, DEFAULT_SETTINGS } from "@/lib/settings";
+import type { AudioOutputMode } from "@/lib/audioOutput";
 import { useChat } from "@/store/chat";
 
 export default function App() {
@@ -23,6 +25,7 @@ export default function App() {
       setSettings(s);
       i18n.changeLanguage(s.lang);
       controllerRef.current = new VoiceController(s);
+      controllerRef.current.applyOutput();
       setLoaded(true);
     });
   }, []);
@@ -33,6 +36,15 @@ export default function App() {
     controllerRef.current?.updateSettings(s);
     setShowSettings(false);
     toast.success("OK");
+  };
+
+  const onChangeOutput = async (mode: AudioOutputMode) => {
+    await controllerRef.current?.cancel(); // ferma eventuale sessione in corso
+    const s = { ...settings, output: mode };
+    setSettings(s);
+    await saveSettings(s);
+    controllerRef.current?.updateSettings(s);
+    await controllerRef.current?.applyOutput();
   };
 
   if (!loaded || !controllerRef.current) return null;
@@ -52,8 +64,9 @@ export default function App() {
 
       <ChatView />
 
-      <footer className="safe-bottom px-4 pt-3 pb-5 border-t border-slate-800">
-        <TalkButton controller={controllerRef.current} />
+      <footer className="safe-bottom px-4 pt-3 pb-5 border-t border-slate-800 flex flex-col gap-3">
+        <OutputSelector value={settings.output} onChange={onChangeOutput} />
+        <TalkButton controller={controllerRef.current} output={settings.output} />
       </footer>
 
       {showSettings && (

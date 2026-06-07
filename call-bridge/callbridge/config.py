@@ -111,7 +111,8 @@ class Config:
 
     # --- Voice gateway per l'app Android (Task #20) ---
     # WebSocket che riceve audio dall'app remota (via Tailscale/LAN), fa
-    # STT -> Hermes -> TTS e rimanda testo+audio. Un turno per volta.
+    # STT -> Hermes -> TTS e rimanda testo+audio. Un turno per volta (viva voce)
+    # o full-duplex (auricolare/bluetooth).
     gateway_enabled: bool = True
     gateway_host: str = "0.0.0.0"          # 0.0.0.0 per essere raggiungibile via Tailscale
     gateway_port: int = 8771

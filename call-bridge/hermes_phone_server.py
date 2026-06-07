@@ -167,6 +167,18 @@ def _get_active_client() -> tuple[OpenAI, str]:
     
     return client, LLM_MODEL
 
+# Helper per estrarre testo da chunk streaming — gestisce glm-5.1 che
+# a volte mette il testo in reasoning_content invece di content.
+def _delta_text(chunk) -> str:
+    """Estrae il token di testo da un chunk streaming OpenAI-compatible."""
+    if not chunk.choices:
+        return ""
+    delta = chunk.choices[0].delta
+    token = getattr(delta, "content", None) or ""
+    if not token:
+        token = getattr(delta, "reasoning_content", None) or ""
+    return token
+
 # Persona di base per l'agente telefonico
 BASE_SYSTEM_PROMPT = (
     "Sei un assistente telefonico intelligente, preciso e ben informato. "
@@ -526,7 +538,8 @@ def _try_tool_calling(session_id: str, text: str, direction: str,
     
     # Se non ci sono tool_calls, il modello ha risposto direttamente
     if not msg.tool_calls:
-        return msg.content or "", "direct_response"
+        text = msg.content or getattr(msg, "reasoning_content", None) or ""
+        return text, "direct_response"
 
     # Esegui i tool calls
     messages.append(msg)
@@ -560,7 +573,8 @@ def _try_tool_calling(session_id: str, text: str, direction: str,
             **extra,
         )
         final = response2.choices[0].message
-        return final.content or "", tool_log
+        text = final.content or getattr(final, "reasoning_content", None) or ""
+        return text, tool_log
     except Exception as e:
         log.error("Seconda chiamata LLM fallita: %s", e)
         return f"[Errore nella generazione della risposta]", tool_log
@@ -623,8 +637,9 @@ def _try_text_tool_calling(session_id: str, text: str, direction: str,
             **extra,
         )
         for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
-                full_text += chunk.choices[0].delta.content
+            t = _delta_text(chunk)
+            if t:
+                full_text += t
     except Exception as e:
         # Se fallisce con tools, riprova senza
         try:
@@ -637,8 +652,9 @@ def _try_text_tool_calling(session_id: str, text: str, direction: str,
                 **extra,
             )
             for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    full_text += chunk.choices[0].delta.content
+                t = _delta_text(chunk)
+                if t:
+                    full_text += t
         except Exception as e2:
             log.error("Streaming fallito: %s", e2)
             return "", "no_text_tools"
@@ -689,8 +705,9 @@ def _try_text_tool_calling(session_id: str, text: str, direction: str,
             **extra,
         )
         for chunk in stream2:
-            if chunk.choices and chunk.choices[0].delta.content:
-                full_response += chunk.choices[0].delta.content
+            t = _delta_text(chunk)
+            if t:
+                full_response += t
     except Exception as e:
         log.error("Seconda chiamata streaming fallita: %s", e)
         return "[Errore nella generazione]", tool_log
@@ -839,8 +856,15 @@ def llm_respond(session_id: str, text: str, direction: str) -> Iterator[str]:
             **extra,
         )
         for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
-                token = chunk.choices[0].delta.content
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            # glm-5.1 (Z.AI) puo' mettere il testo in reasoning_content invece di content
+            # anche con thinking=disabled. Fallback: se content è vuoto, usa reasoning_content.
+            token = getattr(delta, "content", None) or ""
+            if not token:
+                token = getattr(delta, "reasoning_content", None) or ""
+            if token:
                 full_response += token
                 yield token
     except Exception as e:

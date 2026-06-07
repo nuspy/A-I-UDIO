@@ -1,14 +1,57 @@
 import { useRef, useState } from "react";
-import { Mic, Brain, Volume2, Lock } from "lucide-react";
+import { Mic, Brain, Volume2, Lock, Phone, PhoneOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useChat } from "@/store/chat";
 import type { VoiceController } from "@/lib/controller";
+import { isDuplex, type AudioOutputMode } from "@/lib/audioOutput";
 
 const DRAG_THRESHOLD = 60; // px verso l'alto per bloccare la modalità continua
 
-export function TalkButton({ controller }: { controller: VoiceController }) {
+export function TalkButton({
+  controller,
+  output,
+}: {
+  controller: VoiceController;
+  output: AudioOutputMode;
+}) {
   const { t } = useTranslation();
   const phase = useChat((s) => s.phase);
+  const duplex = isDuplex(output);
+
+  // --- comune: colore/icona/etichetta dallo stato ---
+  const color =
+    phase === "speaking" ? "bg-accent2"
+    : phase === "reasoning" ? "bg-amber-600"
+    : phase === "listening" ? "bg-accent"
+    : "bg-slate-700";
+  const label =
+    phase === "speaking" ? t("speaking")
+    : phase === "reasoning" ? t("reasoning")
+    : phase === "listening" ? t("listening")
+    : t("idle");
+
+  // ====== AURICOLARE / BLUETOOTH: toggle comunicazione ======
+  const [active, setActive] = useState(false);
+  if (duplex) {
+    const toggle = async () => setActive(await controller.toggleDuplex());
+    const Icon = active ? PhoneOff : Phone;
+    return (
+      <div className="flex flex-col items-center gap-2 select-none">
+        <div className="text-sm text-slate-400 h-5">{active ? label : t("tapToCall")}</div>
+        <button
+          className={`w-28 h-28 rounded-full ${active ? color : "bg-emerald-600"} text-white shadow-lg flex items-center justify-center transition-all ${active && phase !== "listening" ? "animate-pulse" : ""}`}
+          onClick={toggle}
+        >
+          <Icon size={44} />
+        </button>
+        <div className="text-xs text-slate-500 mt-1">
+          {active ? t("tapToHangup") : t("duplexHint")}
+        </div>
+      </div>
+    );
+  }
+
+  // ====== VIVA VOCE: hold + drag-up (a turni) ======
   const startY = useRef<number | null>(null);
   const [locked, setLocked] = useState(false);
   const [pressing, setPressing] = useState(false);
@@ -34,19 +77,7 @@ export function TalkButton({ controller }: { controller: VoiceController }) {
     setLocked(false);
   };
 
-  const color =
-    phase === "speaking" ? "bg-accent2"
-    : phase === "reasoning" ? "bg-amber-600"
-    : phase === "listening" ? "bg-accent"
-    : "bg-slate-700";
-  const Icon =
-    phase === "speaking" ? Volume2 : phase === "reasoning" ? Brain : Mic;
-  const label =
-    phase === "speaking" ? t("speaking")
-    : phase === "reasoning" ? t("reasoning")
-    : phase === "listening" ? t("listening")
-    : t("idle");
-
+  const Icon = phase === "speaking" ? Volume2 : phase === "reasoning" ? Brain : Mic;
   return (
     <div className="flex flex-col items-center gap-2 select-none">
       <div className="text-sm text-slate-400 h-5">

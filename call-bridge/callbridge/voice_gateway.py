@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import threading
 import time
 from collections.abc import Iterator
 
@@ -123,13 +124,16 @@ class _Connection:
         self._send_json({"type": "ready"})
         log.info("Gateway: connessione app pronta")
 
-        # 4) ciclo dei turni
+        # 4) ciclo dei turni / sessioni
         try:
             while True:
                 start = self._wait_start()
                 if start is None:
                     break  # connessione chiusa
-                self._do_turn(start)
+                if start.get("duplex"):
+                    self._do_duplex_session(start)  # auricolare/bluetooth: full-duplex
+                else:
+                    self._do_turn(start)            # viva voce: a turni (hold/continuous)
         except Exception as e:  # noqa: BLE001 - connessione chiusa o errore
             log.info("Gateway: connessione terminata (%s)", e)
         finally:
@@ -169,19 +173,15 @@ class _Connection:
                 return None
 
     def _do_turn(self, start: dict) -> None:
+        """Viva voce: un turno alla volta (hold = fino a {end}; continuous = fino a pausa)."""
         mode = start.get("mode", "hold")
         lang = start.get("lang") or self.cfg.default_lang
         voice = start.get("voice") or self.cfg.default_voice
         in_rate = int(start.get("sample_rate") or STT_RATE)
         self.tts.configure(voice=voice, lang=lang)
-        # svuota eventuali enunciati STT residui dal turno precedente
-        try:
-            while True:
-                self.stt.utterances.get_nowait()
-        except queue.Empty:
-            pass
+        self._drain_stt()
 
-        # 1) raccogli audio fino a fine turno
+        # 1) raccogli audio fino a fine turno (testo COMPLETO, non solo le prime parole)
         utterance = self._capture_utterance(mode, in_rate)
         if not utterance:
             self._send_json({"type": "transcript", "text": ""})
@@ -190,7 +190,6 @@ class _Connection:
         self._send_json({"type": "transcript", "text": utterance})
 
         # 2) Hermes (streaming) -> TTS + invio testo risposta
-        from .audio_hfp import resample
         try:
             for chunk in _respond_stream(self.brain, utterance, self.cfg):
                 if chunk:
@@ -201,46 +200,136 @@ class _Connection:
             log.error("Gateway: Hermes ha fallito: %s", e)
             self._send_json({"type": "error", "message": f"Hermes: {e}"})
 
-        # 3) ricevi audio TTS e inoltralo all'app (fino a ~quiet di silenzio)
-        last = time.time()
-        sent_any = False
-        while time.time() - last < 4.0:
-            try:
-                seg = self.tts.audio.get(timeout=0.5)
-            except queue.Empty:
-                if sent_any:
-                    break
-                continue
-            sent_any = True
-            last = time.time()
-            self._send_json({"type": "audio_start", "sample_rate": seg.sample_rate})
-            self.ws.send(_f32_to_pcm16(seg.samples))
-            self._send_json({"type": "audio_end"})
-
+        # 3) inoltra TUTTO l'audio TTS (fino a fine sintesi, non solo l'inizio)
+        self._forward_tts_audio()
         self._send_json({"type": "done"})
 
-    def _capture_utterance(self, mode: str, in_rate: int) -> str:
-        """Riceve i frame audio dall'app e ritorna l'enunciato trascritto.
+    def _do_duplex_session(self, start: dict) -> None:
+        """Auricolare/Bluetooth: sessione full-duplex (parla e ascolta insieme).
 
-        hold       -> fino al messaggio {end} (pulsante rilasciato)
-        continuous -> fino al primo enunciato finalizzato dallo STT (pausa/VAD)
+        Un thread riceve l'audio dall'app e lo passa allo STT in continuo; il
+        loop principale, a ogni enunciato finalizzato, interroga Hermes e
+        rimanda testo+audio. Nessun mute durante il TTS (no eco con auricolare/BT).
+        Barge-in: se l'utente riparla mentre l'assistente risponde, si interrompe.
+        Termina su {stop}/{close} dall'app.
         """
         from .audio_hfp import resample
-        deadline = time.time() + 60.0  # tetto di sicurezza per un turno
-        ended = False
-        while time.time() < deadline:
-            # continuous: se lo STT ha gia' finalizzato un enunciato, turno chiuso
-            if mode == "continuous":
+
+        lang = start.get("lang") or self.cfg.default_lang
+        voice = start.get("voice") or self.cfg.default_voice
+        in_rate = int(start.get("sample_rate") or STT_RATE)
+        self.tts.configure(voice=voice, lang=lang)
+        self._drain_stt()
+        stop = threading.Event()
+
+        def _receiver() -> None:
+            while not stop.is_set():
                 try:
-                    first = self.stt.utterances.get_nowait()
-                    return self._coalesce(first)
+                    raw = self.ws.recv(timeout=0.4)
+                except TimeoutError:
+                    continue
+                except Exception:  # noqa: BLE001 - chiusura
+                    stop.set()
+                    break
+                if isinstance(raw, (bytes, bytearray)):
+                    samples = _pcm16_to_f32(bytes(raw))
+                    if in_rate != STT_RATE:
+                        samples = resample(samples, in_rate, STT_RATE)
+                    self.stt.send_audio(samples)
+                else:
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if msg.get("type") in ("stop", "close"):
+                        stop.set()
+                        break
+
+        rt = threading.Thread(target=_receiver, name="gw-duplex-rx", daemon=True)
+        rt.start()
+        self._send_json({"type": "session_started"})
+        log.info("Gateway: sessione full-duplex avviata")
+        try:
+            while not stop.is_set():
+                try:
+                    first = self.stt.utterances.get(timeout=0.4)
                 except queue.Empty:
-                    pass
+                    continue
+                utterance = self._coalesce(first)
+                if not utterance:
+                    continue
+                self._send_json({"type": "transcript", "text": utterance})
+
+                def bargein() -> bool:
+                    return stop.is_set() or not self.stt.utterances.empty()
+
+                try:
+                    for chunk in _respond_stream(self.brain, utterance, self.cfg):
+                        if bargein():
+                            break
+                        if chunk:
+                            self._send_json({"type": "reply", "chunk": chunk})
+                            self.tts.send_text(chunk)
+                    self.tts.flush()
+                except Exception as e:  # noqa: BLE001 - errore lato Hermes
+                    log.error("Gateway: Hermes ha fallito: %s", e)
+                    self._send_json({"type": "error", "message": f"Hermes: {e}"})
+                self._forward_tts_audio(barge_in=bargein)
+                # se interrotti da barge-in: svuota l'audio residuo e avvisa l'app;
+                # altrimenti segnala la fine del turno (l'app torna "in ascolto").
+                if not self.stt.utterances.empty():
+                    self._drain_tts()
+                    self._send_json({"type": "interrupt"})
+                else:
+                    self._send_json({"type": "turn_done"})
+        finally:
+            stop.set()
+            self._send_json({"type": "done"})
+            log.info("Gateway: sessione full-duplex terminata")
+
+    def _capture_utterance(self, mode: str, in_rate: int) -> str:
+        """Riceve l'audio dall'app e ritorna l'enunciato trascritto COMPLETO.
+
+        Raccoglie TUTTI i segmenti finalizzati dallo STT fino a una pausa di
+        silenzio credibile (`ptt_turn_pause_s`), non solo il primo:
+          hold       -> dopo {end}, attende che lo STT finisca di trascrivere;
+          continuous -> chiude il turno dopo la pausa naturale (come Shift+F1).
+        """
+        from .audio_hfp import resample
+
+        quiet = self.cfg.ptt_turn_pause_s
+        no_speech_timeout = 15.0     # niente parlato: esci
+        post_end_timeout = 8.0       # hold: dopo {end} ma niente trascritto
+        t_start = time.monotonic()
+        pieces: list[str] = []
+        last_utt: float | None = None
+        ended = False
+        end_time: float | None = None
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            # 1) preleva tutti gli enunciati gia' pronti
+            try:
+                while True:
+                    t = self.stt.utterances.get_nowait()
+                    if t:
+                        pieces.append(t)
+                        last_utt = time.monotonic()
+            except queue.Empty:
+                pass
+            # 2) fine turno: pausa di silenzio dopo aver parlato
+            if pieces and last_utt and (time.monotonic() - last_utt) >= quiet:
+                break
+            # 3) timeout di sicurezza se non arriva nulla
+            if not pieces:
+                if mode != "continuous" and ended and end_time and \
+                        (time.monotonic() - end_time) >= post_end_timeout:
+                    break
+                if (time.monotonic() - t_start) >= no_speech_timeout:
+                    break
+            # 4) ricevi audio / controllo
             try:
                 raw = self.ws.recv(timeout=0.2)
             except TimeoutError:
-                if ended:
-                    break
                 continue
             except Exception:  # noqa: BLE001 - chiusura
                 break
@@ -249,34 +338,82 @@ class _Connection:
                 if in_rate != STT_RATE:
                     samples = resample(samples, in_rate, STT_RATE)
                 self.stt.send_audio(samples)
-                continue
-            # messaggio JSON
-            try:
-                msg = json.loads(raw)
-            except Exception:  # noqa: BLE001
-                continue
-            if msg.get("type") == "end":
-                ended = True
-                # invia un po' di silenzio per innescare la finalizzazione VAD
-                self.stt.send_audio(np.zeros(STT_RATE // 2, dtype=np.float32))
-        # raccogli l'enunciato finalizzato (con coalescing dei segmenti vicini)
-        try:
-            first = self.stt.utterances.get(timeout=3.0)
-        except queue.Empty:
-            return ""
-        return self._coalesce(first)
+            else:
+                try:
+                    msg = json.loads(raw)
+                except Exception:  # noqa: BLE001
+                    continue
+                if msg.get("type") == "end":
+                    ended = True
+                    end_time = time.monotonic()
+                    # silenzio per innescare la finalizzazione VAD dello STT
+                    self.stt.send_audio(np.zeros(STT_RATE // 2, dtype=np.float32))
+        return " ".join(pieces).strip()
 
     def _coalesce(self, first: str) -> str:
-        """Unisce eventuali segmenti ravvicinati in un solo enunciato."""
+        """Unisce i segmenti STT ravvicinati (entro ptt_turn_pause_s) in un enunciato."""
         text = first
         pause = self.cfg.ptt_turn_pause_s
         while True:
             try:
                 more = self.stt.utterances.get(timeout=pause)
-                text = f"{text} {more}".strip()
+                if more:
+                    text = f"{text} {more}".strip()
             except queue.Empty:
                 break
         return text
+
+    def _forward_tts_audio(self, barge_in=None,
+                           start_timeout: float = 20.0, quiet: float = 2.0) -> None:
+        """Inoltra all'app TUTTI i segmenti audio TTS fino a fine sintesi.
+
+        Attende fino a `start_timeout` il primo segmento (Hermes + sintesi), poi
+        inoltra finche' la coda resta vuota per `quiet` secondi. `barge_in` (se
+        dato) e' un callable: se ritorna True si interrompe subito.
+        """
+        t0 = time.monotonic()
+        first = None
+        while time.monotonic() - t0 < start_timeout:
+            if barge_in and barge_in():
+                return
+            try:
+                first = self.tts.audio.get(timeout=0.2)
+                break
+            except queue.Empty:
+                continue
+        if first is None:
+            return  # nessun audio (risposta vuota)
+        self._send_audio_seg(first)
+        last = time.monotonic()
+        while True:
+            if barge_in and barge_in():
+                return
+            try:
+                seg = self.tts.audio.get(timeout=0.2)
+                self._send_audio_seg(seg)
+                last = time.monotonic()
+            except queue.Empty:
+                if time.monotonic() - last >= quiet:
+                    return
+
+    def _send_audio_seg(self, seg) -> None:
+        self._send_json({"type": "audio_start", "sample_rate": seg.sample_rate})
+        self.ws.send(_f32_to_pcm16(seg.samples))
+        self._send_json({"type": "audio_end"})
+
+    def _drain_stt(self) -> None:
+        try:
+            while True:
+                self.stt.utterances.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _drain_tts(self) -> None:
+        try:
+            while True:
+                self.tts.audio.get_nowait()
+        except queue.Empty:
+            pass
 
     def _close(self) -> None:
         if self.stt is not None:

@@ -51,6 +51,7 @@ export class MicCapture {
 export class AudioPlayer {
   private ctx: AudioContext | null = null;
   private nextStart = 0;
+  private sources = new Set<AudioBufferSourceNode>();
 
   enqueue(pcm16: ArrayBuffer, sampleRate: number): void {
     if (!this.ctx) this.ctx = new AudioContext();
@@ -67,6 +68,17 @@ export class AudioPlayer {
     const startAt = Math.max(now, this.nextStart);
     src.start(startAt);
     this.nextStart = startAt + buf.duration;
+    this.sources.add(src);
+    src.onended = () => this.sources.delete(src);
+  }
+
+  /** Interrompe subito tutto l'audio in riproduzione/coda (barge-in). */
+  stop(): void {
+    for (const s of this.sources) {
+      try { s.stop(); } catch { /* già fermato */ }
+    }
+    this.sources.clear();
+    this.nextStart = 0;
   }
 
   reset(): void {

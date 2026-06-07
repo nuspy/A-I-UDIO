@@ -10,7 +10,10 @@ export interface GatewayHandlers {
   onTranscript?: (text: string) => void;            // cosa ha detto l'utente
   onReply?: (chunk: string) => void;                // risposta di Hermes, a pezzi
   onAudio?: (pcm16: ArrayBuffer, sampleRate: number) => void; // audio risposta
-  onDone?: () => void;                              // turno finito
+  onDone?: () => void;                              // turno/sessione finiti
+  onTurnDone?: () => void;                          // duplex: fine di un turno (resta in sessione)
+  onInterrupt?: () => void;                         // duplex: barge-in, scarta l'audio in coda
+  onSessionStarted?: () => void;                    // duplex: sessione full-duplex avviata
   onError?: (message: string) => void;
   onStatus?: (s: "connecting" | "ready" | "closed") => void;
 }
@@ -80,6 +83,9 @@ export class GatewayClient {
       case "reply": this.handlers.onReply?.(msg.chunk ?? ""); break;
       case "audio_start": this.pendingAudioRate = msg.sample_rate ?? 24000; break;
       case "audio_end": break;
+      case "turn_done": this.handlers.onTurnDone?.(); break;
+      case "interrupt": this.handlers.onInterrupt?.(); break;
+      case "session_started": this.handlers.onSessionStarted?.(); break;
       case "done": this.handlers.onDone?.(); break;
       case "error": this.handlers.onError?.(msg.message ?? "errore"); break;
     }
@@ -96,6 +102,16 @@ export class GatewayClient {
   /** Solo modalità hold: segnala fine del turno (pulsante rilasciato). */
   endTurn() {
     this.send({ type: "end" });
+  }
+
+  /** Full-duplex (auricolare/bluetooth): apre una sessione continua. */
+  startDuplex(lang: string, voice: string, sampleRate: number) {
+    this.send({ type: "start", duplex: true, lang, voice, sample_rate: sampleRate });
+  }
+
+  /** Full-duplex: chiude la sessione (pulsante disattivato). */
+  stopDuplex() {
+    this.send({ type: "stop" });
   }
 
   close() {
