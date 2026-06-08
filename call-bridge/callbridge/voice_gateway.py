@@ -450,6 +450,9 @@ class _Connection:
         Attende fino a `start_timeout` il primo segmento (Hermes + sintesi), poi
         inoltra finche' la coda resta vuota per `quiet` secondi. `barge_in` (se
         dato) e' un callable: se ritorna True si interrompe subito.
+        
+        MODIFICA: invia l'audio in streaming continuo invece che a segmenti,
+        evitando il tempo di attesa del download file sull'app Android.
         """
         t0 = time.monotonic()
         first = None
@@ -463,18 +466,27 @@ class _Connection:
                 continue
         if first is None:
             return  # nessun audio (risposta vuota)
-        self._send_audio_seg(first)
+        
+        # Invia l'audio_start una volta all'inizio dello streaming
+        self._send_json({"type": "audio_start", "sample_rate": first.sample_rate})
+        
+        # Inoltra il primo segmento
+        self.ws.send(_f32_to_pcm16(first.samples))
         last = time.monotonic()
         while True:
             if barge_in and barge_in():
-                return
+                break
             try:
                 seg = self.tts.audio.get(timeout=0.2)
-                self._send_audio_seg(seg)
+                # Invia ogni segmento immediatamente (streaming continuo)
+                self.ws.send(_f32_to_pcm16(seg.samples))
                 last = time.monotonic()
             except queue.Empty:
                 if time.monotonic() - last >= quiet:
-                    return
+                    break
+        
+        # Invia audio_end solo alla FINE dello streaming
+        self._send_json({"type": "audio_end"})
 
     def _send_audio_seg(self, seg) -> None:
         self._send_json({"type": "audio_start", "sample_rate": seg.sample_rate})
