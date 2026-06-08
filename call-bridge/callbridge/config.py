@@ -81,6 +81,12 @@ class Config:
     copilot_use_acp: bool = True
     copilot_loopback_samplerate: int = 48000  # sample rate del device di uscita
     copilot_lang: str = "it"
+    copilot_num_responses: int = 3            # n. di risposte suggerite (regolabile in GUI)
+    # Rispondi con audio: sintetizza (Handy TTS) la risposta scelta e la riproduce
+    # sul device scelto. Per parlare DENTRO la call serve un cavo audio virtuale
+    # (es. VB-CABLE) impostato come microfono dell'app di chiamata.
+    copilot_audio_reply: bool = False         # default off (attivabile da checkbox)
+    copilot_tts_output_device: int | None = None  # None = device di default dell'OS
     copilot_font_size: int = 22               # dimensione testo iniziale (regolabile)
     copilot_scroll_speed: float = 1.0         # autoscroll: frazione di vista/sec (0=off)
     # Nasconde la finestra dalla condivisione schermo / registrazione
@@ -95,7 +101,8 @@ class Config:
         "rispondere. Scrivi in italiano, conciso e leggibile a colpo d'occhio, in "
         "questo formato:\n"
         "CONTESTO: una riga che spiega cosa intende o chiede l'interlocutore.\n"
-        "RISPOSTE:\n- (risposta breve 1)\n- (risposta breve 2)\n- (risposta 3, opzionale)\n"
+        "RISPOSTE: esattamente {n} risposte brevi che l'utente puo' dire, una per "
+        "riga, ognuna su una riga che inizia con '- '.\n"
         "DATI: se servono fatti/numeri/ricerche, usa i tuoi strumenti e aggiungili "
         "qui appena disponibili; altrimenti ometti questa sezione. Non inventare. "
         "Non usare strumenti di sintesi vocale/TTS.]\n\n"

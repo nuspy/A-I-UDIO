@@ -44,22 +44,26 @@ class CopilotEntry:
     done: bool = False
 
 
-def _copilot_respond(brain, text: str, cfg: Config) -> Iterator[str]:
-    """Interroga il cervello col preambolo COPILOTA (diverso da quello vocale)."""
+def _copilot_respond(brain, text: str, cfg: Config, n: int) -> Iterator[str]:
+    """Interroga il cervello col preambolo COPILOTA (n = numero di risposte)."""
     from .acp_client import AcpAgentClient
     from .hermes_client import HermesClient, HermesSession
+    try:
+        pre = cfg.copilot_preamble.format(n=n)
+    except Exception:  # noqa: BLE001 - preambolo senza placeholder
+        pre = cfg.copilot_preamble
     if isinstance(brain, AcpAgentClient):
-        yield from brain.respond(text, preamble=cfg.copilot_preamble)
+        yield from brain.respond(text, preamble=pre)
     elif isinstance(brain, HermesClient):
         sid = f"copilot-{uuid.uuid4().hex[:12]}"
         brain.notify_outgoing(sid, "(copilot)", cfg.default_voice, cfg.copilot_lang)
         session = HermesSession(brain, sid, "OUTGOING")
         try:
-            yield from session.respond(cfg.copilot_preamble + text)
+            yield from session.respond(pre + text)
         finally:
             session.end()
     else:  # StubHermes
-        yield from brain.respond(cfg.copilot_preamble + text)
+        yield from brain.respond(pre + text)
 
 
 class CopilotSession:
@@ -75,6 +79,12 @@ class CopilotSession:
         self._stt: HandySttClient | None = None
         self._threads: list[threading.Thread] = []
         self._seq = 0
+        self.num_responses = int(cfg.copilot_num_responses)
+        self._tts = None
+        self._tts_lock = threading.Lock()
+
+    def set_num_responses(self, n: int) -> None:
+        self.num_responses = max(1, min(6, int(n)))
 
     def start(self) -> None:
         self._stt = HandySttClient(self.cfg.handy_stt_url())
@@ -98,7 +108,60 @@ class CopilotSession:
             t.join(timeout=2.0)
         if self._stt is not None:
             self._stt.close()
+        if self._tts is not None:
+            self._tts.close()
         log.info("Copilota: sessione terminata")
+
+    # --- rispondi con audio (TTS della risposta scelta) -------------------
+
+    def speak(self, text: str) -> None:
+        """Sintetizza `text` con Handy TTS e lo riproduce sul device scelto.
+
+        Per parlare DENTRO la call: impostare `copilot_tts_output_device` su un
+        cavo audio virtuale usato come microfono dall'app di chiamata.
+        """
+        text = (text or "").strip().lstrip("-•* ").strip()
+        if text:
+            threading.Thread(target=self._speak_worker, args=(text,),
+                             name="copilot-speak", daemon=True).start()
+
+    def _speak_worker(self, text: str) -> None:
+        import queue as _q
+
+        import sounddevice as sd
+        from .tts_client import HandyTtsClient
+        with self._tts_lock:
+            try:
+                if self._tts is None:
+                    import requests
+                    try:
+                        requests.post(self.cfg.handy_base_url() + "/models/load",
+                                      json={"tts": True}, timeout=180)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._tts = HandyTtsClient(self.cfg.handy_tts_url())
+                    self._tts.start()
+                    self._tts.configure(voice=self.cfg.default_voice, lang=self.cfg.copilot_lang)
+                self._tts.send_text(text)
+                self._tts.flush()
+                # raccogli i segmenti fino a ~quiet di silenzio, poi riproduci
+                chunks, rate, last = [], 24000, time.monotonic()
+                while time.monotonic() - last < 4.0:
+                    try:
+                        seg = self._tts.audio.get(timeout=0.3)
+                    except _q.Empty:
+                        if chunks:
+                            break
+                        continue
+                    chunks.append(seg.samples)
+                    rate = seg.sample_rate
+                    last = time.monotonic()
+                if chunks:
+                    pcm = np.concatenate(chunks)
+                    sd.play(pcm, rate, device=self.cfg.copilot_tts_output_device)
+                    sd.wait()
+            except Exception as e:  # noqa: BLE001 - TTS/audio non disponibili
+                log.warning("Copilota: riproduzione risposta fallita: %s", e)
 
     # --- cattura loopback -------------------------------------------------
 
@@ -159,7 +222,7 @@ class CopilotSession:
             entry = CopilotEntry(seq=self._seq, utterance=text)
             self.ui_post(lambda e=entry: self.window.add_entry(e))
             try:
-                for chunk in _copilot_respond(self.brain, text, self.cfg):
+                for chunk in _copilot_respond(self.brain, text, self.cfg, self.num_responses):
                     if self._stop.is_set():
                         break
                     if chunk:
@@ -180,8 +243,10 @@ class CopilotWindow:
     _BG = "#0b1020"
     _FG = "#e6e9f2"
 
-    def __init__(self, cfg: Config) -> None:
+    def __init__(self, cfg: Config, on_speak=None, on_num_change=None) -> None:
         self.cfg = cfg
+        self.on_speak = on_speak            # callback(text) per leggere una risposta
+        self.on_num_change = on_num_change  # callback(n) quando cambia il counter
         self.root = None
         self.win = None
         self.text = None
@@ -193,6 +258,9 @@ class CopilotWindow:
         self._speed_lbl = None
         self._capture_btn = None
         self._hidden_capture = bool(cfg.copilot_hide_from_capture)
+        self._num = int(cfg.copilot_num_responses)
+        self._num_lbl = None
+        self._audio_reply = bool(cfg.copilot_audio_reply)
 
     # --- ciclo di vita (thread Tk) ---------------------------------------
 
@@ -224,6 +292,23 @@ class CopilotWindow:
         self._speed_lbl = tk.Label(bar, text="", bg=self._BG, fg="#7c8194")
         self._speed_lbl.pack(side="right", padx=8)
 
+        # Seconda barra: numero di risposte (counter) + rispondi con audio.
+        bar2 = tk.Frame(self.win, bg=self._BG)
+        bar2.pack(side="bottom", fill="x")
+        tk.Label(bar2, text="Risposte:", bg=self._BG, fg=self._FG).pack(side="left", padx=(8, 2))
+        mkbtn("−", self._dec_num).pack(side="left", padx=2, pady=4)
+        self._num_lbl = tk.Label(bar2, text=str(self._num), bg=self._BG, fg=self._FG,
+                                 width=2, font=("Segoe UI", 12, "bold"))
+        self._num_lbl.pack(side="left")
+        mkbtn("+", self._inc_num).pack(side="left", padx=2, pady=4)
+        self._audio_var = tk.BooleanVar(value=self._audio_reply)
+        tk.Checkbutton(
+            bar2, text="🔊 Rispondi con audio (clicca una risposta)",
+            variable=self._audio_var, command=self._on_audio_toggle,
+            bg=self._BG, fg=self._FG, selectcolor="#141a2e",
+            activebackground=self._BG, activeforeground=self._FG,
+        ).pack(side="left", padx=12)
+
         wrap = tk.Frame(self.win, bg=self._BG)
         wrap.pack(side="top", fill="both", expand=True)
         sb = tk.Scrollbar(wrap)
@@ -240,6 +325,12 @@ class CopilotWindow:
         self.text.tag_config("reply", foreground="#86efac")
         self.text.tag_config("data", foreground="#67e8f9")
         self.text.tag_config("note", foreground="#fca5a5")
+        # Click su una risposta -> la legge ad alta voce (se "rispondi con audio").
+        self.text.tag_bind("reply", "<Button-1>", self._on_reply_click)
+        self.text.tag_bind("reply", "<Enter>",
+                           lambda e: self.text.config(cursor="hand2"))
+        self.text.tag_bind("reply", "<Leave>",
+                           lambda e: self.text.config(cursor=""))
 
         self._update_speed_lbl()
         # Nasconde la finestra dalla cattura schermo (deve essere già mappata).
@@ -358,6 +449,30 @@ class CopilotWindow:
             state = "in pausa" if self._paused else f"velocità {self._speed:.2f}/s"
             self._speed_lbl.config(text=state)
 
+    def _inc_num(self) -> None:
+        self._set_num(self._num + 1)
+
+    def _dec_num(self) -> None:
+        self._set_num(self._num - 1)
+
+    def _set_num(self, n: int) -> None:
+        self._num = max(1, min(6, n))
+        if self._num_lbl is not None:
+            self._num_lbl.config(text=str(self._num))
+        if self.on_num_change is not None:
+            self.on_num_change(self._num)
+
+    def _on_audio_toggle(self) -> None:
+        self._audio_reply = bool(self._audio_var.get())
+
+    def _on_reply_click(self, event) -> None:
+        if not self._audio_reply or self.on_speak is None or self.text is None:
+            return
+        idx = self.text.index(f"@{event.x},{event.y}")
+        line = self.text.get(f"{idx} linestart", f"{idx} lineend").strip()
+        if line and not line.upper().startswith("RISPOSTE"):
+            self.on_speak(line)
+
     def _autoscroll(self) -> None:
         if self.text is not None and not self._paused and self._speed > 0:
             try:
@@ -389,12 +504,14 @@ class CopilotController:
                 self._deactivate()
 
     def _activate(self) -> None:
-        window = CopilotWindow(self.cfg)
+        session = CopilotSession(self.cfg, self.brain, self.overlay.post, None)
+        window = CopilotWindow(self.cfg, on_speak=session.speak,
+                               on_num_change=session.set_num_responses)
+        session.window = window
+        self._session = session
         self._window = window
         # apre la finestra sul thread Tk (il root esiste già nel mainloop)
         self.overlay.post(lambda: window.open(self.overlay.get_root()))
-        session = CopilotSession(self.cfg, self.brain, self.overlay.post, window)
-        self._session = session
         session.start()
         log.info("Copilota: attivato (Shift+F4)")
 
