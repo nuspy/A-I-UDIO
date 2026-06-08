@@ -56,6 +56,26 @@ def _f32_to_pcm16(samples: np.ndarray) -> bytes:
     return (clipped * 32767.0).astype("<i2").tobytes()
 
 
+def _normalize_audio(samples: np.ndarray) -> np.ndarray:
+    """Normalizza l'audio: rimuove DC offset e normalizza ampiezza a -1/+1.
+    
+    Migliora la qualità della trascrizione STT eliminando rumore di fondo
+    e garantendo che il segnale sia nel range corretto per il modello.
+    """
+    # Rimuovi DC offset (media)
+    samples = samples - np.mean(samples)
+    
+    # Normalizza ampiezza a -1/+1
+    max_val = np.max(np.abs(samples))
+    if max_val > 0.01:  # Evita divisione per zero se audio troppo silenzioso
+        samples = samples / max_val
+    else:
+        # Se l'audio è quasi muto, restituisci array zero
+        return samples * 0.5
+    
+    return samples
+
+
 def _make_brain(cfg: Config):
     """Crea il 'cervello' (stesso di F1): ACP full agent, HTTP o stub."""
     if cfg.acp_enabled:
@@ -372,6 +392,9 @@ class _Connection:
         silenzio credibile (`ptt_turn_pause_s`), non solo il primo:
           hold       -> dopo {end}, attende che lo STT finisca di trascrivere;
           continuous -> chiude il turno dopo la pausa naturale (come Shift+F1).
+        
+        MIGLIORAMENTO: normalizza l'audio in ingresso per migliorare la qualità
+        della trascrizione STT.
         """
         from .audio_hfp import resample
 
@@ -412,9 +435,13 @@ class _Connection:
             except Exception:  # noqa: BLE001 - chiusura
                 break
             if isinstance(raw, (bytes, bytearray)):
+                # Converti PCM16 -> float32
                 samples = _pcm16_to_f32(bytes(raw))
+                # Resample a 16kHz se necessario
                 if in_rate != STT_RATE:
                     samples = resample(samples, in_rate, STT_RATE)
+                # Normalizza l'audio (rimuovi DC offset, normalizza ampiezza)
+                samples = _normalize_audio(samples)
                 self.stt.send_audio(samples)
             else:
                 try:
@@ -470,8 +497,8 @@ class _Connection:
         # Invia l'audio_start una volta all'inizio dello streaming
         self._send_json({"type": "audio_start", "sample_rate": first.sample_rate})
         
-        # Inoltra il primo segmento
-        self.ws.send(_f32_to_pcm16(first.samples))
+        # Inoltra il primo segmento (in sotto-frame piccoli = streaming fluido)
+        self._send_pcm(first.samples)
         last = time.monotonic()
         while True:
             if barge_in and barge_in():
@@ -479,7 +506,7 @@ class _Connection:
             try:
                 seg = self.tts.audio.get(timeout=0.2)
                 # Invia ogni segmento immediatamente (streaming continuo)
-                self.ws.send(_f32_to_pcm16(seg.samples))
+                self._send_pcm(seg.samples)
                 last = time.monotonic()
             except queue.Empty:
                 if time.monotonic() - last >= quiet:
