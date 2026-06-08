@@ -103,7 +103,18 @@ def _build_brains(cfg: Config, log: logging.Logger):
         brain_full = StubHermes()
 
     brain_limited = HermesClient(cfg) if cfg.hermes_mode == "http" else StubHermes()
-    return brain_full, brain_limited
+
+    # Cervello COPILOTA (Shift+F4): istanza dedicata (l'ACP parte lazy alla 1a
+    # attivazione) per non mischiare il contesto col PTT.
+    brain_copilot = None
+    if cfg.copilot_enabled:
+        if cfg.copilot_use_acp and cfg.acp_enabled:
+            brain_copilot = AcpAgentClient(cfg)
+        elif cfg.hermes_mode == "http":
+            brain_copilot = HermesClient(cfg)
+        else:
+            brain_copilot = StubHermes()
+    return brain_full, brain_limited, brain_copilot
 
 
 def _start_gateway_thread(cfg: Config, log: logging.Logger) -> None:
@@ -129,15 +140,22 @@ def _run_ptt_mainloop(cfg: Config, log: logging.Logger) -> None:
     from callbridge.ptt import PushToTalkManager
     from callbridge.ptt_overlay import BrainOverlay
 
-    brain_full, brain_limited = _build_brains(cfg, log)
+    brain_full, brain_limited, brain_copilot = _build_brains(cfg, log)
     # L'overlay (tkinter) DEVE girare sul thread principale: gli prendiamo il
     # mainloop. Hotkey/sessioni girano su thread separati e aggiornano lo stato.
     overlay = BrainOverlay()
-    manager = PushToTalkManager(cfg, brain_full, brain_limited, overlay=overlay)
+    copilot = None
+    if brain_copilot is not None:
+        from callbridge.copilot import CopilotController
+        copilot = CopilotController(cfg, brain_copilot, overlay)
+    manager = PushToTalkManager(cfg, brain_full, brain_limited,
+                                overlay=overlay, copilot=copilot)
     manager.start()
     print(f"Push-to-talk: {cfg.push_to_talk_hotkey}=agente completo (casse), "
           f"{cfg.push_to_talk_hotkey_fullduplex}=completo (cuffie), "
-          f"{cfg.push_to_talk_hotkey_limited}=limitato. Ctrl+C per uscire.")
+          f"{cfg.push_to_talk_hotkey_limited}=limitato"
+          + (f", {cfg.push_to_talk_hotkey_copilot}=copilota" if copilot else "")
+          + ". Ctrl+C per uscire.")
     try:
         overlay.mainloop()  # bloccante (thread principale)
     except KeyboardInterrupt:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import queue
 from collections.abc import Callable
 
 log = logging.getLogger("callbridge.ptt.overlay")
@@ -51,10 +52,24 @@ class BrainOverlay:
         self._status = None
         self._frame = 0
         self._visible = False
+        # Comandi da eseguire sul thread Tk (es. aprire/aggiornare la finestra
+        # copilota): i thread di lavoro accodano qui, il _tick li esegue.
+        self._cmd_queue: queue.Queue[Callable[[], None]] = queue.Queue()
 
     def set_state_fn(self, fn: Callable[[], str]) -> None:
         """Imposta la sorgente di stato (chiamabile da qualsiasi thread)."""
         self.state_fn = fn
+
+    def post(self, fn: Callable[[], None]) -> None:
+        """Esegue `fn` sul thread Tk (thread-safe). No-op se Tk assente."""
+        if _TK_OK:
+            self._cmd_queue.put(fn)
+        else:
+            log.debug("post() ignorato: Tk non disponibile")
+
+    def get_root(self):
+        """Ritorna il root Tk (disponibile dentro un `post`, non prima)."""
+        return self._root
 
     # --- ciclo di vita (thread principale) -------------------------------
 
@@ -99,6 +114,15 @@ class BrainOverlay:
     # --- aggiornamento periodico ----------------------------------------
 
     def _tick(self) -> None:
+        # Esegue i comandi accodati da altri thread (sul thread Tk).
+        while True:
+            try:
+                self._cmd_queue.get_nowait()()
+            except queue.Empty:
+                break
+            except Exception:  # noqa: BLE001 - un comando non deve fermare il tick
+                log.exception("Comando overlay fallito")
+
         try:
             state = self.state_fn() or "hidden"
         except Exception:  # noqa: BLE001 - state_fn puo' riferire a sessioni morte

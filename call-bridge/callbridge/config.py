@@ -69,6 +69,33 @@ class Config:
     ptt_input_device: int | None = None
     ptt_output_device: int | None = None
 
+    # --- Copilota da conversazione (Task #22) ---
+    # Hotkey Shift+F4: apre una finestra che ascolta l'INTERLOCUTORE di una
+    # call/riunione SUL PC (cattura il loopback = audio in uscita del PC) e
+    # suggerisce contesto + risposte. La voce dell'utente (microfono) NON viene
+    # mai catturata, quindi non innesca risposte. Niente TTS (output solo testo).
+    copilot_enabled: bool = True
+    push_to_talk_hotkey_copilot: str = "shift+f4"
+    # True = usa l'agente completo ACP (con tool/ricerche) anche per il copilota
+    # (istanza dedicata, avviata alla prima attivazione). False = modello HTTP/stub.
+    copilot_use_acp: bool = True
+    copilot_loopback_samplerate: int = 48000  # sample rate del device di uscita
+    copilot_lang: str = "it"
+    copilot_font_size: int = 22               # dimensione testo iniziale (regolabile)
+    copilot_scroll_speed: float = 1.0         # autoscroll: frazione di vista/sec (0=off)
+    copilot_preamble: str = (
+        "[Stai assistendo l'utente DURANTE una chiamata o riunione. Il testo qui "
+        "sotto e' l'ultimo enunciato dell'INTERLOCUTORE (NON dell'utente): non "
+        "rispondere come se fossi tu a parlare, ma aiuta l'utente a capire e a "
+        "rispondere. Scrivi in italiano, conciso e leggibile a colpo d'occhio, in "
+        "questo formato:\n"
+        "CONTESTO: una riga che spiega cosa intende o chiede l'interlocutore.\n"
+        "RISPOSTE:\n- (risposta breve 1)\n- (risposta breve 2)\n- (risposta 3, opzionale)\n"
+        "DATI: se servono fatti/numeri/ricerche, usa i tuoi strumenti e aggiungili "
+        "qui appena disponibili; altrimenti ometti questa sezione. Non inventare. "
+        "Non usare strumenti di sintesi vocale/TTS.]\n\n"
+    )
+
     # --- Hermes ---
     # Hermes e' SERVER per le chiamate (vedi skill/SKILL.md per la spec).
     # L'orchestrator chiama: /incoming-call, /outgoing-call, /utterance (SSE),

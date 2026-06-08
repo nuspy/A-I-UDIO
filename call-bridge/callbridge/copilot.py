@@ -1,0 +1,374 @@
+"""Copilota da conversazione (Task #22) — hotkey Shift+F4.
+
+Apre una finestra desktop che ascolta l'INTERLOCUTORE di una chiamata/riunione
+sul PC e suggerisce, per ogni suo enunciato: contesto breve + 2-3 risposte +
+(più avanti) dati/ricerche online. La voce dell'utente NON viene mai catturata.
+
+Filtro della voce dell'utente = LOOPBACK: si cattura l'audio in USCITA del PC
+(ciò che esce da casse/cuffie = voce dell'interlocutore). Il microfono non è
+coinvolto, quindi la voce dell'utente è esclusa per costruzione (niente ML,
+niente calibrazione). Cattura via libreria `soundcard` (WASAPI loopback).
+
+Thread/Tk:
+  - thread `copilot-capture`: loopback -> resample 16k -> Handy STT.
+  - thread `copilot-brain`:   STT -> coalescing -> cervello -> coda UI.
+  - thread Tk (di BrainOverlay): apre/aggiorna la finestra; tutti gli update UI
+    passano per `overlay.post(...)` (eseguito nel `_tick` dell'overlay).
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+
+import numpy as np
+
+from .audio_hfp import resample
+from .config import Config
+from .stt_client import HandySttClient
+
+log = logging.getLogger("callbridge.copilot")
+
+STT_RATE = 16000
+
+
+@dataclass
+class CopilotEntry:
+    seq: int
+    utterance: str        # enunciato dell'interlocutore (header)
+    body: str = ""        # risposta del cervello accumulata
+    done: bool = False
+
+
+def _copilot_respond(brain, text: str, cfg: Config) -> Iterator[str]:
+    """Interroga il cervello col preambolo COPILOTA (diverso da quello vocale)."""
+    from .acp_client import AcpAgentClient
+    from .hermes_client import HermesClient, HermesSession
+    if isinstance(brain, AcpAgentClient):
+        yield from brain.respond(text, preamble=cfg.copilot_preamble)
+    elif isinstance(brain, HermesClient):
+        sid = f"copilot-{uuid.uuid4().hex[:12]}"
+        brain.notify_outgoing(sid, "(copilot)", cfg.default_voice, cfg.copilot_lang)
+        session = HermesSession(brain, sid, "OUTGOING")
+        try:
+            yield from session.respond(cfg.copilot_preamble + text)
+        finally:
+            session.end()
+    else:  # StubHermes
+        yield from brain.respond(cfg.copilot_preamble + text)
+
+
+class CopilotSession:
+    """Pipeline di lavoro: loopback -> STT -> cervello -> coda UI (no Tk qui)."""
+
+    def __init__(self, cfg: Config, brain, ui_post: Callable[[Callable[[], None]], None],
+                 window: "CopilotWindow") -> None:
+        self.cfg = cfg
+        self.brain = brain
+        self.ui_post = ui_post
+        self.window = window
+        self._stop = threading.Event()
+        self._stt: HandySttClient | None = None
+        self._threads: list[threading.Thread] = []
+        self._seq = 0
+
+    def start(self) -> None:
+        self._stt = HandySttClient(self.cfg.handy_stt_url())
+        try:
+            self._stt.start()
+        except (TimeoutError, OSError) as e:
+            log.error("Copilota: STT non raggiungibile: %s", e)
+            self.ui_post(lambda: self.window.add_note(f"STT non raggiungibile: {e}"))
+            return
+        self._threads = [
+            threading.Thread(target=self._capture, name="copilot-capture", daemon=True),
+            threading.Thread(target=self._brain_loop, name="copilot-brain", daemon=True),
+        ]
+        for t in self._threads:
+            t.start()
+        log.info("Copilota: sessione avviata (loopback -> STT -> cervello)")
+
+    def stop(self) -> None:
+        self._stop.set()
+        for t in self._threads:
+            t.join(timeout=2.0)
+        if self._stt is not None:
+            self._stt.close()
+        log.info("Copilota: sessione terminata")
+
+    # --- cattura loopback -------------------------------------------------
+
+    def _capture(self) -> None:
+        try:
+            import soundcard as sc
+        except ImportError:
+            log.error("Copilota: libreria 'soundcard' assente (pip install soundcard)")
+            self.ui_post(lambda: self.window.add_note(
+                "Manca la libreria 'soundcard': esegui  pip install soundcard"))
+            return
+        in_rate = self.cfg.copilot_loopback_samplerate
+        block = max(1, int(in_rate * self.cfg.block_ms / 1000))
+        while not self._stop.is_set():
+            try:
+                spk = sc.default_speaker()
+                mic = sc.get_microphone(str(spk.name), include_loopback=True)
+                with mic.recorder(samplerate=in_rate, channels=1) as rec:
+                    log.info("Copilota: loopback da '%s' @%dHz", spk.name, in_rate)
+                    while not self._stop.is_set():
+                        data = rec.record(numframes=block)
+                        mono = data[:, 0] if getattr(data, "ndim", 1) > 1 else data
+                        pcm = mono.astype(np.float32)
+                        if in_rate != STT_RATE:
+                            pcm = resample(pcm, in_rate, STT_RATE)
+                        if self._stt is not None:
+                            self._stt.send_audio(pcm)
+            except Exception as e:  # noqa: BLE001 - device cambiato/occupato
+                if self._stop.is_set():
+                    break
+                log.warning("Copilota: cattura loopback interrotta (%s), riprovo", e)
+                time.sleep(1.0)
+
+    # --- STT -> cervello --------------------------------------------------
+
+    def _coalesce(self, first: str) -> str:
+        text = first
+        pause = self.cfg.ptt_turn_pause_s
+        while not self._stop.is_set():
+            try:
+                more = self._stt.utterances.get(timeout=pause)
+                if more:
+                    text = f"{text} {more}".strip()
+            except queue.Empty:
+                break
+        return text
+
+    def _brain_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                first = self._stt.utterances.get(timeout=0.4)
+            except queue.Empty:
+                continue
+            text = self._coalesce(first)
+            if not text:
+                continue
+            self._seq += 1
+            entry = CopilotEntry(seq=self._seq, utterance=text)
+            self.ui_post(lambda e=entry: self.window.add_entry(e))
+            try:
+                for chunk in _copilot_respond(self.brain, text, self.cfg):
+                    if self._stop.is_set():
+                        break
+                    if chunk:
+                        entry.body += chunk
+                        self.ui_post(lambda e=entry: self.window.update_entry(e))
+            except Exception as e:  # noqa: BLE001 - errore lato cervello
+                entry.body += f"\n[errore: {e}]"
+                self.ui_post(lambda e=entry: self.window.update_entry(e))
+            finally:
+                entry.done = True
+                self.ui_post(lambda e=entry: self.window.update_entry(e))
+
+
+class CopilotWindow:
+    """Finestra Tk (vive SOLO sul thread Tk). Testo grande scrollabile con
+    autoscroll a velocità regolabile e dimensione font regolabile."""
+
+    _BG = "#0b1020"
+    _FG = "#e6e9f2"
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.root = None
+        self.win = None
+        self.text = None
+        self._font = None
+        self._speed = float(cfg.copilot_scroll_speed)
+        self._paused = False
+        self._fps = 30
+        self._after_id = None
+        self._speed_lbl = None
+
+    # --- ciclo di vita (thread Tk) ---------------------------------------
+
+    def open(self, root) -> None:
+        import tkinter as tk
+        from tkinter import font as tkfont
+        self.root = root
+        self.win = tk.Toplevel(root)
+        self.win.title("Copilota — conversazione")
+        self.win.configure(bg=self._BG)
+        self.win.attributes("-topmost", True)
+        sw = root.winfo_screenwidth()
+        self.win.geometry(f"720x900+{max(0, sw - 740)}+40")
+
+        self._font = tkfont.Font(family="Segoe UI", size=self.cfg.copilot_font_size)
+
+        bar = tk.Frame(self.win, bg=self._BG)
+        bar.pack(side="bottom", fill="x")
+        def mkbtn(txt, cmd):
+            return tk.Button(bar, text=txt, command=cmd, bg="#141a2e", fg=self._FG,
+                             activebackground="#2563eb", relief="flat", padx=10, pady=6)
+        mkbtn("A−", self._dec_font).pack(side="left", padx=2, pady=4)
+        mkbtn("A+", self._inc_font).pack(side="left", padx=2, pady=4)
+        mkbtn("« lento", self._dec_speed).pack(side="left", padx=2, pady=4)
+        mkbtn("» veloce", self._inc_speed).pack(side="left", padx=2, pady=4)
+        mkbtn("⏯ pausa", self._toggle_pause).pack(side="left", padx=2, pady=4)
+        self._speed_lbl = tk.Label(bar, text="", bg=self._BG, fg="#7c8194")
+        self._speed_lbl.pack(side="right", padx=8)
+
+        wrap = tk.Frame(self.win, bg=self._BG)
+        wrap.pack(side="top", fill="both", expand=True)
+        sb = tk.Scrollbar(wrap)
+        sb.pack(side="right", fill="y")
+        self.text = tk.Text(wrap, wrap="word", bg=self._BG, fg=self._FG,
+                            insertbackground=self._FG, font=self._font,
+                            padx=14, pady=12, spacing1=2, spacing3=6,
+                            yscrollcommand=sb.set, state="disabled", borderwidth=0)
+        self.text.pack(side="left", fill="both", expand=True)
+        sb.config(command=self.text.yview)
+        # tag solo-colore: così cambiare la dimensione del Font le aggiorna tutte
+        self.text.tag_config("hdr", foreground="#9ecbff")
+        self.text.tag_config("ctx", foreground="#e6e9f2")
+        self.text.tag_config("reply", foreground="#86efac")
+        self.text.tag_config("data", foreground="#67e8f9")
+        self.text.tag_config("note", foreground="#fca5a5")
+
+        self._update_speed_lbl()
+        self._autoscroll()
+
+    def close(self) -> None:
+        if self._after_id is not None and self.root is not None:
+            try:
+                self.root.after_cancel(self._after_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._after_id = None
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        self.win = None
+        self.text = None
+
+    # --- contenuto (thread Tk) -------------------------------------------
+
+    def add_entry(self, e: CopilotEntry) -> None:
+        if self.text is None:
+            return
+        self.text.config(state="normal")
+        self.text.insert("end", f"\n▶ {e.utterance}\n", ("hdr",))
+        self.text.mark_set(f"bs{e.seq}", "end-1c")
+        self.text.mark_gravity(f"bs{e.seq}", "left")
+        self.text.insert("end", "…\n", ("ctx",))
+        self.text.config(state="disabled")
+
+    def update_entry(self, e: CopilotEntry) -> None:
+        if self.text is None:
+            return
+        self.text.config(state="normal")
+        try:
+            self.text.delete(f"bs{e.seq}", "end-1c")
+        except Exception:  # noqa: BLE001 - mark mancante
+            self.text.config(state="disabled")
+            return
+        for line in e.body.split("\n"):
+            up = line.strip().upper()
+            if up.startswith("CONTESTO"):
+                tag = "ctx"
+            elif up.startswith("RISPOSTE") or line.lstrip().startswith(("-", "•", "*")):
+                tag = "reply"
+            elif up.startswith("DATI"):
+                tag = "data"
+            else:
+                tag = "ctx"
+            self.text.insert("end", line + "\n", (tag,))
+        self.text.config(state="disabled")
+
+    def add_note(self, msg: str) -> None:
+        if self.text is None:
+            return
+        self.text.config(state="normal")
+        self.text.insert("end", f"\n[{msg}]\n", ("note",))
+        self.text.config(state="disabled")
+
+    # --- controlli --------------------------------------------------------
+
+    def _inc_font(self) -> None:
+        if self._font:
+            self._font.configure(size=min(72, self._font.cget("size") + 2))
+
+    def _dec_font(self) -> None:
+        if self._font:
+            self._font.configure(size=max(10, self._font.cget("size") - 2))
+
+    def _inc_speed(self) -> None:
+        self._speed = min(5.0, round(self._speed + 0.25, 2))
+        self._update_speed_lbl()
+
+    def _dec_speed(self) -> None:
+        self._speed = max(0.0, round(self._speed - 0.25, 2))
+        self._update_speed_lbl()
+
+    def _toggle_pause(self) -> None:
+        self._paused = not self._paused
+        self._update_speed_lbl()
+
+    def _update_speed_lbl(self) -> None:
+        if self._speed_lbl is not None:
+            state = "in pausa" if self._paused else f"velocità {self._speed:.2f}/s"
+            self._speed_lbl.config(text=state)
+
+    def _autoscroll(self) -> None:
+        if self.text is not None and not self._paused and self._speed > 0:
+            try:
+                top, bottom = self.text.yview()
+                if bottom < 1.0:
+                    self.text.yview_moveto(min(top + self._speed / self._fps, 1.0))
+            except Exception:  # noqa: BLE001
+                pass
+        if self.root is not None and self.win is not None:
+            self._after_id = self.root.after(int(1000 / self._fps), self._autoscroll)
+
+
+class CopilotController:
+    """Crea/distrugge sessione + finestra al toggle della hotkey Shift+F4."""
+
+    def __init__(self, cfg: Config, brain, overlay) -> None:
+        self.cfg = cfg
+        self.brain = brain
+        self.overlay = overlay
+        self._lock = threading.Lock()
+        self._session: CopilotSession | None = None
+        self._window: CopilotWindow | None = None
+
+    def toggle(self) -> None:
+        with self._lock:
+            if self._session is None:
+                self._activate()
+            else:
+                self._deactivate()
+
+    def _activate(self) -> None:
+        window = CopilotWindow(self.cfg)
+        self._window = window
+        # apre la finestra sul thread Tk (il root esiste già nel mainloop)
+        self.overlay.post(lambda: window.open(self.overlay.get_root()))
+        session = CopilotSession(self.cfg, self.brain, self.overlay.post, window)
+        self._session = session
+        session.start()
+        log.info("Copilota: attivato (Shift+F4)")
+
+    def _deactivate(self) -> None:
+        if self._session is not None:
+            self._session.stop()
+            self._session = None
+        win = self._window
+        self._window = None
+        if win is not None:
+            self.overlay.post(win.close)
+        log.info("Copilota: disattivato")

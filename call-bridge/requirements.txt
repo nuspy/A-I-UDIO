@@ -7,3 +7,4 @@ flask>=3.0              # server di controllo dell'orchestrator (API per Hermes/
 soxr>=0.3               # resampling audio (HFP <-> 16 kHz STT, 24 kHz TTS -> HFP)
 pynput>=1.7             # hotkey globale per il push-to-talk (default Ctrl+Space)
 websockets>=12       # voice gateway WebSocket server per l app Android
+soundcard>=0.4.3      # cattura loopback (audio in uscita del PC) per il copilota Shift+F4

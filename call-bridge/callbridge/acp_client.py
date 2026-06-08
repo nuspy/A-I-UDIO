@@ -201,12 +201,17 @@ class AcpAgentClient:
 
     # --- API "cervello" ---------------------------------------------------
 
-    def respond(self, text: str) -> Iterator[str]:
-        """Invia l'enunciato all'agente e yielda i chunk di risposta (testo)."""
+    def respond(self, text: str, preamble: str | None = None) -> Iterator[str]:
+        """Invia l'enunciato all'agente e yielda i chunk di risposta (testo).
+
+        `preamble` sovrascrive il preambolo vocale di default (usato es. dal
+        copilota, che ha istruzioni diverse). None = `cfg.acp_voice_preamble`.
+        """
         with self._lock:
             if not self._ensure_started():
                 return
-            prompt_text = (self.cfg.acp_voice_preamble or "") + text
+            pre = self.cfg.acp_voice_preamble if preamble is None else preamble
+            prompt_text = (pre or "") + text
             rid = self._nid()
             self._send("session/prompt", {
                 "sessionId": self._session_id,

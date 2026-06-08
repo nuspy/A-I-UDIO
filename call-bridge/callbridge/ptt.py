@@ -34,13 +34,15 @@ class PushToTalkSession(StreamingSession):
 class PushToTalkManager:
     """Ascolta la hotkey globale e apre/chiude la sessione push-to-talk."""
 
-    def __init__(self, config: Config, brain_full, brain_limited=None, overlay=None) -> None:
+    def __init__(self, config: Config, brain_full, brain_limited=None, overlay=None,
+                 copilot=None) -> None:
         self.cfg = config
         # brain_full: agente Hermes COMPLETO (ACP, con tool) -> F1/F2.
         # brain_limited: modello LIMITATO (phone server) -> F3 (simulazione).
         self.brain_full = brain_full
         self.brain_limited = brain_limited if brain_limited is not None else brain_full
         self.overlay = overlay  # BrainOverlay (o None se UI non disponibile)
+        self.copilot = copilot  # CopilotController (o None) -> Shift+F4
         self._session: PushToTalkSession | None = None
         # Callback di chiusura della sessione Hermes (None per lo stub).
         self._session_end = None
@@ -58,26 +60,40 @@ class PushToTalkManager:
         hk_f1 = self._to_pynput(self.cfg.push_to_talk_hotkey)
         hk_f2 = self._to_pynput(self.cfg.push_to_talk_hotkey_fullduplex)
         hk_f3 = self._to_pynput(self.cfg.push_to_talk_hotkey_limited)
+        hotkeys = {
+            hk_f1: lambda: self._toggle(self.brain_full, half_duplex=True),
+            hk_f2: lambda: self._toggle(self.brain_full, half_duplex=True),
+            hk_f3: lambda: self._toggle(self.brain_limited, half_duplex=True),
+        }
+        # Shift+F4: copilota da conversazione (apre/chiude la finestra).
+        if self.copilot is not None:
+            hotkeys[self._to_pynput(self.cfg.push_to_talk_hotkey_copilot)] = self._toggle_copilot
         try:
-            self._listener = keyboard.GlobalHotKeys({
-                hk_f1: lambda: self._toggle(self.brain_full, half_duplex=True),
-                hk_f2: lambda: self._toggle(self.brain_full, half_duplex=True),
-                hk_f3: lambda: self._toggle(self.brain_limited, half_duplex=True),
-            })
+            self._listener = keyboard.GlobalHotKeys(hotkeys)
             self._listener.start()
         except Exception as e:  # noqa: BLE001 - hotkey non valida o backend assente
             log.error("Push-to-talk non avviato: %s", e)
             return
         log.info("Push-to-talk attivo (turn-based, mic muto durante reasoning/TTS): "
-                 "%s/%s (agente completo), %s (limitato/simulazione)",
+                 "%s/%s (agente completo), %s (limitato/simulazione)%s",
                  self.cfg.push_to_talk_hotkey, self.cfg.push_to_talk_hotkey_fullduplex,
-                 self.cfg.push_to_talk_hotkey_limited)
+                 self.cfg.push_to_talk_hotkey_limited,
+                 f", {self.cfg.push_to_talk_hotkey_copilot} (copilota)" if self.copilot else "")
 
     def stop(self) -> None:
         if self._listener is not None:
             self._listener.stop()
             self._listener = None
         self._stop_session()
+        if self.copilot is not None:
+            try:
+                self.copilot._deactivate()
+            except Exception as e:  # noqa: BLE001
+                log.warning("Copilota: stop fallito: %s", e)
+
+    def _toggle_copilot(self) -> None:
+        if self.copilot is not None:
+            self.copilot.toggle()
 
     # --- gestione sessione -----------------------------------------------
 
