@@ -53,10 +53,16 @@ export class AudioPlayer {
   private nextStart = 0;
   private sources = new Set<AudioBufferSourceNode>();
 
+  // Margine di sicurezza (s) per il primo chunk / dopo un underrun: evita
+  // glitch quando i frame arrivano con jitter di rete (streaming continuo).
+  private static readonly LEAD = 0.12;
+
   enqueue(pcm16: ArrayBuffer, sampleRate: number): void {
     if (!this.ctx) this.ctx = new AudioContext();
     const ctx = this.ctx;
+    if (ctx.state === "suspended") void ctx.resume();
     const i16 = new Int16Array(pcm16);
+    if (i16.length === 0) return;
     const f32 = new Float32Array(i16.length);
     for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
     const buf = ctx.createBuffer(1, f32.length, sampleRate);
@@ -65,9 +71,11 @@ export class AudioPlayer {
     src.buffer = buf;
     src.connect(ctx.destination);
     const now = ctx.currentTime;
-    const startAt = Math.max(now, this.nextStart);
-    src.start(startAt);
-    this.nextStart = startAt + buf.duration;
+    // Se siamo rimasti senza audio (nextStart nel passato), riparti con un
+    // piccolo lead; altrimenti accoda esattamente dopo l'ultimo (gapless).
+    if (this.nextStart < now) this.nextStart = now + AudioPlayer.LEAD;
+    src.start(this.nextStart);
+    this.nextStart += buf.duration;
     this.sources.add(src);
     src.onended = () => this.sources.delete(src);
   }

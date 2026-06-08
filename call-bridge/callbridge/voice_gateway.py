@@ -515,9 +515,19 @@ class _Connection:
         # Invia audio_end solo alla FINE dello streaming
         self._send_json({"type": "audio_end"})
 
+    def _send_pcm(self, samples, chunk_bytes: int = 8192) -> None:
+        """Invia PCM16 all'app in sotto-frame piccoli (~8 KB) per uno streaming
+        fluido e a bassa latenza (la riproduzione parte subito, niente download)."""
+        pcm = _f32_to_pcm16(samples)
+        if len(pcm) <= chunk_bytes:
+            self.ws.send(pcm)
+            return
+        for i in range(0, len(pcm), chunk_bytes):
+            self.ws.send(pcm[i:i + chunk_bytes])
+
     def _send_audio_seg(self, seg) -> None:
         self._send_json({"type": "audio_start", "sample_rate": seg.sample_rate})
-        self.ws.send(_f32_to_pcm16(seg.samples))
+        self._send_pcm(seg.samples)
         self._send_json({"type": "audio_end"})
 
     def _drain_stt(self) -> None:
