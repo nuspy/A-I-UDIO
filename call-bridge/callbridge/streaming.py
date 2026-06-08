@@ -102,7 +102,7 @@ class StreamingSession:
         try:
             stt.start()
             tts.start()
-            tts.configure(voice=self.voice, lang=self.lang)
+            tts.configure(voice=self.voice, lang=self.lang, speed=self.cfg.tts_speed)
         except (TimeoutError, OSError) as e:
             log.error("Apertura dei WebSocket di Handy fallita: %s", e)
             stt.close()

@@ -123,6 +123,7 @@ class Config:
 
     # --- Comportamento ---
     poll_status_interval_s: float = 1.0    # frequenza polling /status del telefono
+    tts_speed: float = 1.2                 # velocita' di sintesi TTS (1.0 = normale, >1 = piu' veloce)
 
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None) -> "Config":
