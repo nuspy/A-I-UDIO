@@ -191,6 +191,8 @@ class CopilotWindow:
         self._fps = 30
         self._after_id = None
         self._speed_lbl = None
+        self._capture_btn = None
+        self._hidden_capture = bool(cfg.copilot_hide_from_capture)
 
     # --- ciclo di vita (thread Tk) ---------------------------------------
 
@@ -217,6 +219,8 @@ class CopilotWindow:
         mkbtn("« lento", self._dec_speed).pack(side="left", padx=2, pady=4)
         mkbtn("» veloce", self._inc_speed).pack(side="left", padx=2, pady=4)
         mkbtn("⏯ pausa", self._toggle_pause).pack(side="left", padx=2, pady=4)
+        self._capture_btn = mkbtn("", self._toggle_capture)
+        self._capture_btn.pack(side="left", padx=2, pady=4)
         self._speed_lbl = tk.Label(bar, text="", bg=self._BG, fg="#7c8194")
         self._speed_lbl.pack(side="right", padx=8)
 
@@ -238,7 +242,38 @@ class CopilotWindow:
         self.text.tag_config("note", foreground="#fca5a5")
 
         self._update_speed_lbl()
+        # Nasconde la finestra dalla cattura schermo (deve essere già mappata).
+        self.win.update_idletasks()
+        self._apply_capture_affinity()
         self._autoscroll()
+
+    def _apply_capture_affinity(self) -> None:
+        """SetWindowDisplayAffinity sul top-level: esclude la finestra dalla
+        condivisione schermo/registrazione (Win10 2004+). No-op se non Windows."""
+        import ctypes
+        WDA_NONE = 0x00000000
+        WDA_EXCLUDEFROMCAPTURE = 0x00000011
+        try:
+            user32 = ctypes.windll.user32
+            child = self.win.winfo_id()
+            hwnd = user32.GetParent(child) or child   # top-level reale del Toplevel Tk
+            aff = WDA_EXCLUDEFROMCAPTURE if self._hidden_capture else WDA_NONE
+            ok = user32.SetWindowDisplayAffinity(hwnd, aff)
+            if not ok:
+                log.warning("Copilota: SetWindowDisplayAffinity fallito (%s)",
+                            ctypes.WinError())
+        except Exception as e:  # noqa: BLE001 - non Windows o API assente
+            log.warning("Copilota: esclusione dalla cattura non applicata: %s", e)
+        self._update_capture_btn()
+
+    def _toggle_capture(self) -> None:
+        self._hidden_capture = not self._hidden_capture
+        self._apply_capture_affinity()
+
+    def _update_capture_btn(self) -> None:
+        if self._capture_btn is not None:
+            self._capture_btn.config(
+                text="🙈 invisibile" if self._hidden_capture else "👁 visibile")
 
     def close(self) -> None:
         if self._after_id is not None and self.root is not None:

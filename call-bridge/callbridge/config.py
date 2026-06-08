@@ -83,6 +83,11 @@ class Config:
     copilot_lang: str = "it"
     copilot_font_size: int = 22               # dimensione testo iniziale (regolabile)
     copilot_scroll_speed: float = 1.0         # autoscroll: frazione di vista/sec (0=off)
+    # Nasconde la finestra dalla condivisione schermo / registrazione
+    # (SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE, Win10 2004+): Zoom/Teams/
+    # Meet/OBS non la catturano, ma resta visibile a te. Non protegge da una FOTO
+    # dello schermo. Regolabile a runtime con il pulsante nella finestra.
+    copilot_hide_from_capture: bool = True
     copilot_preamble: str = (
         "[Stai assistendo l'utente DURANTE una chiamata o riunione. Il testo qui "
         "sotto e' l'ultimo enunciato dell'INTERLOCUTORE (NON dell'utente): non "
