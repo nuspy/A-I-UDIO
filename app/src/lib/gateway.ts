@@ -6,10 +6,19 @@
 
 export type TurnMode = "hold" | "continuous";
 
+export interface MediaMsg {
+  kind: "image" | "video";
+  url?: string;       // media già come URL
+  token?: string;     // oppure token da servire dal media server
+  port?: number;
+  mime?: string;
+}
+
 export interface GatewayHandlers {
   onTranscript?: (text: string) => void;            // cosa ha detto l'utente
   onReply?: (chunk: string) => void;                // risposta di Hermes, a pezzi
   onAudio?: (pcm16: ArrayBuffer, sampleRate: number) => void; // audio risposta
+  onMedia?: (m: MediaMsg) => void;                  // immagine/video generati da Hermes
   onDone?: () => void;                              // turno/sessione finiti
   onTurnDone?: () => void;                          // duplex: fine di un turno (resta in sessione)
   onInterrupt?: () => void;                         // duplex: barge-in, scarta l'audio in coda
@@ -83,6 +92,7 @@ export class GatewayClient {
       case "reply": this.handlers.onReply?.(msg.chunk ?? ""); break;
       case "audio_start": this.pendingAudioRate = msg.sample_rate ?? 24000; break;
       case "audio_end": break;
+      case "media": this.handlers.onMedia?.(msg as MediaMsg); break;
       case "turn_done": this.handlers.onTurnDone?.(); break;
       case "interrupt": this.handlers.onInterrupt?.(); break;
       case "session_started": this.handlers.onSessionStarted?.(); break;
@@ -97,6 +107,11 @@ export class GatewayClient {
 
   sendAudio(pcm16: ArrayBuffer) {
     if (this.connected) this.ws!.send(pcm16);
+  }
+
+  /** Invia un'immagine (base64) da allegare al prossimo messaggio per Hermes. */
+  sendImage(dataB64: string, mime: string) {
+    this.send({ type: "image", data: dataB64, mime });
   }
 
   /** Solo modalità hold: segnala fine del turno (pulsante rilasciato). */

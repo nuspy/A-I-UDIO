@@ -117,6 +117,9 @@ class Config:
     gateway_host: str = "0.0.0.0"          # 0.0.0.0 per essere raggiungibile via Tailscale
     gateway_port: int = 8771
     gateway_auth_token: str = "change-me-control-token"  # token condiviso con l'app
+    # Server HTTP per i media (immagini/video generati da Hermes): l'app li
+    # scarica via URL (meglio del base64 sul WebSocket, soprattutto per i video).
+    gateway_media_port: int = 8772
 
     # --- Comportamento ---
     poll_status_interval_s: float = 1.0    # frequenza polling /status del telefono

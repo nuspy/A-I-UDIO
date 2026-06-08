@@ -28,6 +28,11 @@ const resources = {
       outEarpiece: "Auricolare",
       outSpeaker: "Viva voce",
       outBluetooth: "Bluetooth",
+      attachImage: "Allega immagine",
+      saveLocal: "Salva in locale",
+      cancel: "Annulla",
+      saved: "Salvato",
+      saveFailed: "Salvataggio fallito",
     },
   },
   en: {
@@ -56,6 +61,11 @@ const resources = {
       outEarpiece: "Earpiece",
       outSpeaker: "Speaker",
       outBluetooth: "Bluetooth",
+      attachImage: "Attach image",
+      saveLocal: "Save to device",
+      cancel: "Cancel",
+      saved: "Saved",
+      saveFailed: "Save failed",
     },
   },
 };

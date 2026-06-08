@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -87,6 +88,40 @@ def _respond_stream(brain, text: str, cfg: Config) -> Iterator[str]:
         yield from brain.respond(text)
 
 
+# Tag che Hermes inserisce nel testo per allegare media: [[media:image:SRC]]
+# o [[media:video:SRC]] dove SRC e' un path locale/WSL o un URL.
+_MEDIA_RE = re.compile(r"\[\[media:(image|video):([^\]]+)\]\]", re.IGNORECASE)
+
+
+class _ReplyFilter:
+    """Estrae i tag media dal flusso di risposta e restituisce il testo 'pulito'
+    da leggere/mostrare, tenendo da parte eventuali tag ancora incompleti."""
+
+    def __init__(self) -> None:
+        self.buf = ""
+
+    def feed(self, chunk: str):
+        self.buf += chunk
+        media = []
+        while True:
+            m = _MEDIA_RE.search(self.buf)
+            if not m:
+                break
+            media.append((m.group(1).lower(), m.group(2).strip()))
+            self.buf = self.buf[: m.start()] + self.buf[m.end():]
+        open_idx = self.buf.rfind("[[")
+        if open_idx != -1 and "]]" not in self.buf[open_idx:]:
+            safe, self.buf = self.buf[:open_idx], self.buf[open_idx:]
+        else:
+            safe, self.buf = self.buf, ""
+        return safe, media
+
+    def flush(self):
+        text, self.buf = self.buf, ""
+        media = [(m.group(1).lower(), m.group(2).strip()) for m in _MEDIA_RE.finditer(text)]
+        return _MEDIA_RE.sub("", text), media
+
+
 class _Connection:
     """Gestisce una connessione app: piu' turni in sequenza."""
 
@@ -96,9 +131,68 @@ class _Connection:
         self.brain = brain
         self.stt: HandySttClient | None = None
         self.tts: HandyTtsClient | None = None
+        self._pending_image: str | None = None  # immagine allegata dall'app
 
     def _send_json(self, obj: dict) -> None:
         self.ws.send(json.dumps(obj))
+
+    def _handle_image_msg(self, msg: dict) -> None:
+        """Salva un'immagine inviata dall'app; sara' allegata al prossimo enunciato."""
+        from . import media as media_mod
+        data = msg.get("data")
+        if not data:
+            return
+        try:
+            self._pending_image = media_mod.save_incoming_image(
+                data, msg.get("mime", "image/jpeg"))
+            log.info("Gateway: immagine allegata ricevuta (%s)", self._pending_image)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Gateway: immagine non salvata: %s", e)
+
+    def _with_attachment(self, utterance: str) -> str:
+        """Antepone all'enunciato il riferimento a un'immagine allegata dall'app."""
+        if self._pending_image:
+            note = f"[L'utente ha allegato un'immagine: {self._pending_image}]\n"
+            self._pending_image = None
+            return note + utterance
+        return utterance
+
+    def _emit_media(self, kind: str, src: str) -> None:
+        """Manda all'app un media generato da Hermes (via URL del media server)."""
+        from . import media as media_mod
+        if src.startswith(("http://", "https://")):
+            self._send_json({"type": "media", "kind": kind, "url": src})
+            return
+        token = media_mod.register_file(src)
+        if token:
+            self._send_json({"type": "media", "kind": kind,
+                             "token": token, "port": self.cfg.gateway_media_port})
+        else:
+            log.warning("Gateway: media non trovato: %s", src)
+
+    def _stream_reply(self, utterance: str, bargein=None) -> None:
+        """Hermes -> filtro tag media -> testo all'app + TTS; media -> URL all'app."""
+        rf = _ReplyFilter()
+        try:
+            for chunk in _respond_stream(self.brain, self._with_attachment(utterance), self.cfg):
+                if bargein and bargein():
+                    return
+                safe, media = rf.feed(chunk)
+                for kind, src in media:
+                    self._emit_media(kind, src)
+                if safe:
+                    self._send_json({"type": "reply", "chunk": safe})
+                    self.tts.send_text(safe)
+            safe, media = rf.flush()
+            for kind, src in media:
+                self._emit_media(kind, src)
+            if safe:
+                self._send_json({"type": "reply", "chunk": safe})
+                self.tts.send_text(safe)
+            self.tts.flush()
+        except Exception as e:  # noqa: BLE001 - errore lato Hermes
+            log.error("Gateway: Hermes ha fallito: %s", e)
+            self._send_json({"type": "error", "message": f"Hermes: {e}"})
 
     def run(self) -> None:
         # 1) autenticazione
@@ -189,16 +283,8 @@ class _Connection:
             return
         self._send_json({"type": "transcript", "text": utterance})
 
-        # 2) Hermes (streaming) -> TTS + invio testo risposta
-        try:
-            for chunk in _respond_stream(self.brain, utterance, self.cfg):
-                if chunk:
-                    self._send_json({"type": "reply", "chunk": chunk})
-                    self.tts.send_text(chunk)
-            self.tts.flush()
-        except Exception as e:  # noqa: BLE001 - errore lato Hermes
-            log.error("Gateway: Hermes ha fallito: %s", e)
-            self._send_json({"type": "error", "message": f"Hermes: {e}"})
+        # 2) Hermes (streaming) -> testo+media all'app + TTS
+        self._stream_reply(utterance)
 
         # 3) inoltra TUTTO l'audio TTS (fino a fine sintesi, non solo l'inizio)
         self._forward_tts_audio()
@@ -244,6 +330,8 @@ class _Connection:
                     if msg.get("type") in ("stop", "close"):
                         stop.set()
                         break
+                    if msg.get("type") == "image":
+                        self._handle_image_msg(msg)
 
         rt = threading.Thread(target=_receiver, name="gw-duplex-rx", daemon=True)
         rt.start()
@@ -263,17 +351,7 @@ class _Connection:
                 def bargein() -> bool:
                     return stop.is_set() or not self.stt.utterances.empty()
 
-                try:
-                    for chunk in _respond_stream(self.brain, utterance, self.cfg):
-                        if bargein():
-                            break
-                        if chunk:
-                            self._send_json({"type": "reply", "chunk": chunk})
-                            self.tts.send_text(chunk)
-                    self.tts.flush()
-                except Exception as e:  # noqa: BLE001 - errore lato Hermes
-                    log.error("Gateway: Hermes ha fallito: %s", e)
-                    self._send_json({"type": "error", "message": f"Hermes: {e}"})
+                self._stream_reply(utterance, bargein=bargein)
                 self._forward_tts_audio(barge_in=bargein)
                 # se interrotti da barge-in: svuota l'audio residuo e avvisa l'app;
                 # altrimenti segnala la fine del turno (l'app torna "in ascolto").
@@ -343,7 +421,9 @@ class _Connection:
                     msg = json.loads(raw)
                 except Exception:  # noqa: BLE001
                     continue
-                if msg.get("type") == "end":
+                if msg.get("type") == "image":
+                    self._handle_image_msg(msg)
+                elif msg.get("type") == "end":
                     ended = True
                     end_time = time.monotonic()
                     # silenzio per innescare la finalizzazione VAD dello STT
@@ -425,6 +505,14 @@ class _Connection:
 def run_gateway(cfg: Config) -> None:
     """Avvia il voice gateway WebSocket (bloccante)."""
     from websockets.sync.server import serve
+
+    from .media import start_media_server
+
+    # Server HTTP per i media (immagini/video generati da Hermes).
+    try:
+        start_media_server(cfg.gateway_host, cfg.gateway_media_port)
+    except OSError as e:  # porta occupata: i media non funzioneranno, ma la voce sì
+        log.error("Media server non avviato (%s): media disabilitati", e)
 
     brain = _make_brain(cfg)
 

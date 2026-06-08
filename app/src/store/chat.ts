@@ -2,11 +2,17 @@ import { create } from "zustand";
 
 export type Role = "user" | "assistant";
 
+export interface Media {
+  kind: "image" | "video";
+  url: string;
+}
+
 export interface Message {
   id: string;
   role: Role;
   text: string;
   pending?: boolean; // risposta in streaming non ancora completa
+  media?: Media;     // immagine/video allegati
 }
 
 export type Phase = "idle" | "listening" | "reasoning" | "speaking";
@@ -18,6 +24,7 @@ interface ChatState {
   setPhase: (p: Phase) => void;
   setConnected: (c: boolean) => void;
   addUser: (text: string) => void;
+  addMedia: (role: Role, media: Media) => void;
   startAssistant: () => string; // ritorna l'id del messaggio in streaming
   appendAssistant: (id: string, chunk: string) => void;
   finishAssistant: (id: string) => void;
@@ -35,6 +42,8 @@ export const useChat = create<ChatState>((set) => ({
   setConnected: (c) => set({ connected: c }),
   addUser: (text) =>
     set((s) => ({ messages: [...s.messages, { id: newId(), role: "user", text }] })),
+  addMedia: (role, media) =>
+    set((s) => ({ messages: [...s.messages, { id: newId(), role, text: "", media }] })),
   startAssistant: () => {
     const id = newId();
     set((s) => ({ messages: [...s.messages, { id, role: "assistant", text: "", pending: true }] }));

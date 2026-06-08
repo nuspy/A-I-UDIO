@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Settings as SettingsIcon, Trash2, Wifi, WifiOff } from "lucide-react";
+import { Settings as SettingsIcon, Trash2, Wifi, WifiOff, ImagePlus } from "lucide-react";
 import { toast } from "sonner";
 import { ChatView } from "@/components/ChatView";
 import { TalkButton } from "@/components/TalkButton";
@@ -57,6 +57,7 @@ export default function App() {
           <span className={connected ? "text-emerald-400" : "text-slate-500"} title={connected ? t("connected") : t("disconnected")}>
             {connected ? <Wifi size={18} /> : <WifiOff size={18} />}
           </span>
+          <button onClick={() => controllerRef.current?.attachImage()} aria-label={t("attachImage")}><ImagePlus size={18} className="text-slate-400" /></button>
           <button onClick={clear} aria-label={t("clearChat")}><Trash2 size={18} className="text-slate-400" /></button>
           <button onClick={() => setShowSettings(true)} aria-label={t("settings")}><SettingsIcon size={18} className="text-slate-400" /></button>
         </div>

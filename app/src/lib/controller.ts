@@ -9,7 +9,8 @@
  *      Il pulsante ATTIVA/DISATTIVA la comunicazione (sessione continua).
  */
 import { toast } from "sonner";
-import { GatewayClient, type TurnMode } from "./gateway";
+import { Camera, CameraResultType, CameraSource } from "@capacitor/camera";
+import { GatewayClient, type TurnMode, type MediaMsg } from "./gateway";
 import { MicCapture, AudioPlayer } from "./audio";
 import { setAudioOutput, clearAudioOutput, isDuplex, type AudioOutputMode } from "./audioOutput";
 import { useChat } from "@/store/chat";
@@ -62,6 +63,7 @@ export class VoiceController {
         st.setPhase("speaking");
       },
       onAudio: (pcm, rate) => this.player.enqueue(pcm, rate),
+      onMedia: (m) => useChat.getState().addMedia("assistant", { kind: m.kind, url: this.mediaUrl(m) }),
       onTurnDone: () => {
         const st = useChat.getState();
         if (this.assistantId) { st.finishAssistant(this.assistantId); this.assistantId = null; }
@@ -178,6 +180,49 @@ export class VoiceController {
     this.player.stop();
     useChat.getState().setPhase("idle");
     await clearAudioOutput();
+  }
+
+  // ===== MEDIA (immagini/video) =================================
+
+  private mediaHost(): string {
+    try {
+      return new URL(this.settings.gatewayUrl.replace(/^ws/, "http")).hostname;
+    } catch {
+      return "127.0.0.1";
+    }
+  }
+
+  /** Costruisce l'URL scaricabile del media (dal token+porta o URL diretto). */
+  mediaUrl(m: MediaMsg): string {
+    if (m.url) return m.url;
+    return `http://${this.mediaHost()}:${m.port ?? 8772}/media/${m.token}`;
+  }
+
+  /** Scatta/sceglie un'immagine e l'allega al prossimo messaggio per Hermes. */
+  async attachImage(): Promise<void> {
+    try {
+      await this.ensureConnected();
+    } catch {
+      toast.error("Connessione fallita");
+      return;
+    }
+    try {
+      const photo = await Camera.getPhoto({
+        quality: 80,
+        resultType: CameraResultType.Base64,
+        source: CameraSource.Prompt, // chiede: fotocamera o galleria
+      });
+      if (!photo.base64String) return;
+      const mime = `image/${photo.format || "jpeg"}`;
+      this.gw?.sendImage(photo.base64String, mime);
+      useChat.getState().addMedia("user", {
+        kind: "image",
+        url: `data:${mime};base64,${photo.base64String}`,
+      });
+      toast.success("Immagine allegata — ora parla per inviarla a Hermes");
+    } catch {
+      /* utente ha annullato la selezione */
+    }
   }
 
   async cancel(): Promise<void> {
