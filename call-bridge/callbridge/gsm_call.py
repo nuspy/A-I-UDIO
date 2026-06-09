@@ -1,0 +1,238 @@
+"""Conversazione vocale TURN-BASED su modem SIM800C (audio a file).
+
+Il SIM800C non espone l'audio della chiamata su USB: l'unica via e' a **file**
+(verificato il file system; CMEDPLAY/CREC presenti, da validare con la SIM che
+raggiungano davvero uplink/downlink). Questo modulo orchestra un turno alla volta,
+come Shift+F1:
+
+  AI parla:   testo -> Handy TTS -> PCM -> AMR-NB -> FSWRITE -> CMEDPLAY (nella call)
+  AI ascolta: CREC (finestra fissa) -> FSREAD -> AMR -> PCM 16k -> Handy STT -> testo
+  cervello:   testo utente -> brain.respond() -> testo risposta -> AI parla ...
+
+NB: senza un audio live non c'e' VAD sul downlink, quindi si registra una
+FINESTRA FISSA (`gsm_record_window_s`) per turno. Da rifinire quando arriva la SIM
+(path esatto di CREC, modo CMEDPLAY verso l'uplink, durata finestra).
+"""
+from __future__ import annotations
+
+import logging
+import time
+
+import numpy as np
+
+from .config import Config
+from .gsm_audio import amr_to_pcm, pcm_to_amr
+from .gsm_modem import GsmModem
+from .stt_client import HandySttClient
+from .tts_client import HandyTtsClient
+
+log = logging.getLogger("callbridge.gsm.call")
+
+
+class GsmCallSession:
+    """Una conversazione turn-based su una chiamata GSM gia' stabilita."""
+
+    def __init__(self, cfg: Config, modem: GsmModem, brain) -> None:
+        self.cfg = cfg
+        self.modem = modem
+        self.brain = brain
+        self._active = False
+        self._ended = False
+        # il modem segnala la fine chiamata via on_call_ended -> _ended
+        self.voice = cfg.default_voice
+        self.lang = cfg.default_lang
+
+    # --- API alto livello -------------------------------------------------
+
+    def run_outgoing(self, number: str, greeting: str = "Pronto?") -> None:
+        log.info("GSM: chiamo %s", number)
+        if not self.modem.dial(number):
+            log.error("GSM: dial fallito (SIM/registrazione?). Stato: %s", self.modem.status())
+            return
+        # Attendiamo che risponda (best-effort: il SIM800 non da' sempre un URC
+        # affidabile di "answered"; diamo qualche secondo poi partiamo).
+        time.sleep(self.cfg.gsm_answer_wait_s)
+        self._conversation(opening=greeting)
+
+    def run_answer(self) -> None:
+        log.info("GSM: rispondo alla chiamata in arrivo")
+        if not self.modem.answer():
+            log.error("GSM: answer fallito")
+            return
+        time.sleep(1.0)
+        self._conversation(opening="Pronto?")
+
+    # --- ciclo conversazione ---------------------------------------------
+
+    def _conversation(self, opening: str | None) -> None:
+        self._active = True
+        self._ended = False
+        try:
+            if opening:
+                self._speak(opening)
+            while self._active and not self._ended:
+                user = self._listen(self.cfg.gsm_record_window_s)
+                if self._ended:
+                    break
+                if not user:
+                    log.info("GSM: nessun parlato nel turno, riascolto")
+                    continue
+                log.info("GSM utente -> %s", user)
+                reply = self._think(user)
+                if reply:
+                    self._speak(reply)
+        finally:
+            self.modem.hangup()
+            self._active = False
+            log.info("GSM: conversazione terminata")
+
+    def _think(self, text: str) -> str:
+        """Interroga il cervello (Hermes) e raccoglie la risposta testuale."""
+        try:
+            chunks = self.brain.respond(text)
+            return "".join(c for c in chunks if isinstance(c, str)).strip()
+        except Exception as e:  # noqa: BLE001
+            log.error("GSM: brain.respond errore: %s", e)
+            return ""
+
+    # --- AI parla (TTS -> AMR -> CMEDPLAY) -------------------------------
+
+    def _speak(self, text: str) -> None:
+        log.info("GSM AI -> %s", text)
+        tts = HandyTtsClient(self.cfg.handy_tts_url())
+        try:
+            tts.start()
+            tts.configure(voice=self.voice, lang=self.lang, speed=self.cfg.tts_speed)
+            tts.send_text(text)
+            tts.end()
+            segs, rate = self._drain_tts(tts)
+        finally:
+            tts.close()
+        if not segs:
+            log.warning("GSM: TTS non ha prodotto audio")
+            return
+        pcm = np.concatenate(segs)
+        amr = pcm_to_amr(pcm, rate)
+        f = self.cfg.gsm_tts_file
+        if not self.modem.fs_write(f, amr):
+            log.error("GSM: FSWRITE del TTS fallito")
+            return
+        if not self.modem.play_media(f, volume=self.cfg.gsm_play_volume):
+            log.error("GSM: CMEDPLAY fallito")
+            return
+        # Attende la durata della clip (niente URC affidabile di fine play).
+        dur = len(pcm) / float(rate)
+        self._sleep_interruptible(dur + 0.5)
+
+    def _drain_tts(self, tts: HandyTtsClient, grace: float = 1.5, hard_cap: float = 30.0):
+        """Raccoglie i segmenti audio finche' la coda resta vuota per `grace` s."""
+        segs: list[np.ndarray] = []
+        rate = 24000
+        deadline = time.time() + hard_cap
+        last = time.time()
+        while time.time() < deadline:
+            try:
+                seg = tts.audio.get(timeout=0.2)
+            except Exception:  # queue.Empty
+                if segs and (time.time() - last) > grace:
+                    break
+                continue
+            rate = seg.sample_rate
+            segs.append(np.asarray(seg.samples, dtype="f4"))
+            last = time.time()
+        return segs, rate
+
+    # --- AI ascolta (CREC -> AMR -> STT) ---------------------------------
+
+    def _listen(self, window_s: float) -> str:
+        if not self.modem.record_start(file_id=self.cfg.gsm_record_id):
+            log.error("GSM: CREC start fallito")
+            return ""
+        self._sleep_interruptible(window_s)
+        self.modem.record_stop()
+        amr = self.modem.fs_read(self.cfg.gsm_record_file)
+        if not amr:
+            log.warning("GSM: nessuna registrazione letta (%s)", self.cfg.gsm_record_file)
+            return ""
+        try:
+            pcm = amr_to_pcm(amr, 16000)
+        except Exception as e:  # noqa: BLE001
+            log.error("GSM: decodifica AMR fallita: %s", e)
+            return ""
+        return self._stt(pcm)
+
+    def _stt(self, pcm16k: np.ndarray) -> str:
+        stt = HandySttClient(self.cfg.handy_stt_url())
+        try:
+            stt.start()
+            # invia in blocchi da ~100ms
+            step = 1600
+            for i in range(0, len(pcm16k), step):
+                stt.send_audio(pcm16k[i:i + step])
+                time.sleep(0.005)
+            # attende che lo STT finalizzi (sul silenzio di coda della finestra)
+            time.sleep(1.2)
+            parts = []
+            while True:
+                try:
+                    parts.append(stt.utterances.get(timeout=0.3))
+                except Exception:  # queue.Empty
+                    break
+            return " ".join(parts).strip()
+        finally:
+            stt.close()
+
+    # --- util -------------------------------------------------------------
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        end = time.time() + seconds
+        while time.time() < end and not self._ended:
+            time.sleep(0.1)
+
+    def mark_ended(self) -> None:
+        self._ended = True
+
+
+# --- CLI di test -----------------------------------------------------------
+
+def _main() -> None:
+    import argparse
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    ap = argparse.ArgumentParser(description="Chiamata vocale turn-based via SIM800C")
+    ap.add_argument("number", help="numero da chiamare, es. +39333xxxxxxx")
+    ap.add_argument("--greeting", default="Pronto, sono l'assistente. Come posso aiutarti?")
+    ap.add_argument("--brain", choices=["stub", "acp", "http"], default="stub")
+    args = ap.parse_args()
+
+    cfg = Config.load()
+
+    if args.brain == "acp":
+        from .acp_client import AcpAgentClient
+        brain = AcpAgentClient(cfg)
+    elif args.brain == "http":
+        from .hermes_client import HermesClient
+        brain = HermesClient(cfg)
+    else:
+        from .stubs import StubHermes
+        brain = StubHermes()
+
+    session = None
+    modem = GsmModem(
+        cfg.gsm_port, cfg.gsm_baud,
+        on_call_ended=lambda: session.mark_ended() if session else None,
+    )
+    modem.open()
+    st = modem.status()
+    log.info("Stato modem: %s", st)
+    if not st.get("registered"):
+        log.warning("Modem NON registrato alla rete (SIM assente o PIN?). La chiamata fallira'.")
+    session = GsmCallSession(cfg, modem, brain)
+    try:
+        session.run_outgoing(args.number, greeting=args.greeting)
+    finally:
+        modem.close()
+
+
+if __name__ == "__main__":
+    _main()

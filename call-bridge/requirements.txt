@@ -8,3 +8,4 @@ soxr>=0.3               # resampling audio (HFP <-> 16 kHz STT, 24 kHz TTS -> HF
 pynput>=1.7             # hotkey globale per il push-to-talk (default Ctrl+Space)
 websockets>=12       # voice gateway WebSocket server per l app Android
 soundcard>=0.4.3      # cattura loopback (audio in uscita del PC) per il copilota Shift+F4
+pyserial>=3.5         # driver AT del modem GSM/GPRS USB (SIM800C su COM, callbridge/gsm_modem.py)

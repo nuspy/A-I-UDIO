@@ -156,8 +156,10 @@ I file in `templates/` contengono **tutto il codice necessario** per installare 
 
 ```bash
 C:\Users\atain\AppData\Local\Programs\Python\Python312\python.exe -m pip install \
-  flask openai ddgs numpy pyyaml sounddevice requests websocket-client soxr pynput
+  flask openai ddgs numpy pyyaml sounddevice requests websocket-client soxr pynput pyserial
 ```
+
+> Per il modem GSM USB (SIM800C) serve anche `pyserial` (qui sopra) e **ffmpeg** nel PATH con `libopencore_amrnb`. Vedi la sezione "Modem GSM/GPRS USB".
 
 Per il phone server (se eseguito standalone):
 ```bash
@@ -277,6 +279,46 @@ Stop-ScheduledTask   -TaskName callAPIcall-PTT                    # ferma (loop 
 ```
 
 **⚠️ Doppio bind su :8770** — sia il servizio NSSM `main.py serve` sia `main.py all` (supervisore) bindano :8770. Convivono (Windows ne riporta uno a caso), ma per evitarlo si può disinstallare il servizio NSSM (`install-service.ps1 -Uninstall`, richiede admin) lasciando solo il supervisore.
+
+## Modem GSM/GPRS USB (SIM800C) — chiamate dirette dal PC
+
+Trasporto **alternativo** al giro Bluetooth-HFP: un modem USB **SIMCom SIM800C** (chip **CH340**, porta seriale `COM6` @115200) fa **chiamate/SMS/GPRS direttamente dal PC** via comandi AT, senza il telefono Android. Off di default (`gsm_enabled=false`). Lo stesso strato AT controlla anche i moduli 4G (Quectel EC25 / SIMCom SIM7600).
+
+### ⚠️ Limite audio del SIM800C (verificato dal firmware)
+L'audio della chiamata sul SIM800C è **solo analogico** (canali `CHFA`/`CMIC`; pin MIC/SPK **non esposti** su questa scheda) e **non passa su USB**: niente scheda audio USB, niente stream PCM live sulla seriale (`CPCMREG`/`CMEDIA`/`CCMXPLAY`/`CSDVC` → ERROR). L'unica via voce è **a FILE, turn-based** (stile Shift+F1):
+- TTS → AMR-NB (ffmpeg) → `AT+FSWRITE` → `AT+CMEDPLAY` nella chiamata
+- voce in arrivo → `AT+CREC` su file → `AT+FSREAD` → AMR → STT
+
+**DA VALIDARE CON UNA SIM** (non testabile senza): che `CMEDPLAY` raggiunga l'**uplink** (l'interlocutore sente) e `CREC` il **downlink** (voce remota). Per voce real-time pulita meglio un modulo **4G con USB Audio (UAC)** (EC25/SIM7600): audio come scheda audio USB → riusa la pipeline `sounddevice` esistente.
+
+### Componenti
+- `callbridge/gsm_modem.py` — driver AT (pyserial): `dial/answer/hangup`, URC `RING/+CLIP`, SMS, stato rete/SIM, file system, `play_media`(CMEDPLAY)/`record`(CREC), DTMF. CLI: `python -m callbridge.gsm_modem status|fstest|call <n>|sms <n> "<testo>"|monitor`.
+- `callbridge/gsm_audio.py` — PCM↔AMR-NB via **ffmpeg** (`libopencore_amrnb`).
+- `callbridge/gsm_call.py` — `GsmCallSession`: conversazione **turn-based** (TTS→CMEDPLAY / CREC→STT + cervello Hermes). CLI: `python -m callbridge.gsm_call <numero> [--brain stub|acp|http]`.
+- Orchestratore: endpoint `/gsm/status` · `/gsm/call {number}` · `/gsm/hangup` nel control server (attivi **solo** se `gsm_enabled`; il modem si apre all'avvio e auto-risponde se `gsm_auto_answer`).
+
+### Installazione (sistema)
+1. **Dipendenze Python**: `pyserial` (in `requirements.txt`). `python.exe -m pip install pyserial`.
+2. **ffmpeg** nel PATH con `libopencore_amrnb` (verifica: `ffmpeg -encoders | findstr amr`).
+3. **Driver CH340** (Windows lo installa da solo; altrimenti driver WCH). Il modem appare come `COM<n>` — impostarla in `gsm_port`.
+4. **SIM 2G** (Micro/Nano), **PIN disattivato**. ⚠️ Il SIM800C è **solo 2G**: verificare che l'operatore abbia ancora copertura 2G.
+5. Abilitare con `gsm_enabled: true` in `config.json` (e `gsm_port` corretta), poi riavviare l'orchestratore.
+
+### Config (config.json / env `CALLBRIDGE_*`)
+| Parametro | Default | Descrizione |
+|---|---|---|
+| `gsm_enabled` | `false` | abilita modem + endpoint `/gsm/*` |
+| `gsm_port` / `gsm_baud` | `COM6` / `115200` | porta seriale del modem |
+| `gsm_record_window_s` | `8.0` | finestra di registrazione per turno (niente VAD live) |
+| `gsm_answer_wait_s` | `6.0` | attesa risposta dopo `ATD` |
+| `gsm_auto_answer` | `true` | risponde da solo alle chiamate in arrivo |
+| `gsm_tts_file`/`gsm_record_file` | `C:\tts.amr` / `C:\rec.amr` | file sulla flash del modulo |
+| `gsm_record_id` / `gsm_play_volume` | `1` / `80` | id CREC / volume CMEDPLAY |
+
+### Test rapido
+1. `python -m callbridge.gsm_modem status` → segnale, `sim_inserted`, `registered`.
+2. `python -m callbridge.gsm_modem fstest` → verifica file system (senza SIM).
+3. Con SIM registrata: `python -m callbridge.gsm_call <numero> --brain acp` → conversazione turn-based (qui si validano CMEDPLAY/CREC).
 
 ## Configurazione — Parametri modificabili
 
@@ -543,7 +585,7 @@ python3 /mnt/c/Projects/callAPIcall/skill/callctl.py status
 
 ```bash
 /mnt/c/Users/atain/AppData/Local/Programs/Python/Python312/python.exe -m pip install \
-  sounddevice numpy requests websocket-client flask soxr pynput
+  sounddevice numpy requests websocket-client flask soxr pynput pyserial
 ```
 
 ### Telefono Android

@@ -143,6 +143,82 @@ def create_app(config: Config, bridge: CallBridge | None = None) -> Flask:
         except HandyError as e:
             return jsonify({"error": str(e)}), 502
 
+    # --- Modem GSM/GPRS USB (SIM800C) — attivo SOLO se gsm_enabled --------
+    # Chiamate cellulari dirette dal PC via AT su porta seriale (alternativa al
+    # giro Bluetooth-HFP). Audio turn-based a file (vedi gsm_call.py). Off di
+    # default: non apre la seriale ne' aggiunge endpoint se gsm_enabled=False.
+    if config.gsm_enabled:
+        import threading
+
+        from .gsm_call import GsmCallSession
+        from .gsm_modem import GsmModem
+
+        _gsm: dict = {"modem": None, "session": None}
+
+        def _gsm_brain():
+            if config.acp_enabled:
+                from .acp_client import AcpAgentClient
+                return AcpAgentClient(config)
+            return StubHermes()
+
+        def _gsm_mark_ended() -> None:
+            if _gsm["session"] is not None:
+                _gsm["session"].mark_ended()
+
+        def _gsm_on_incoming(number: str | None) -> None:
+            log.info("GSM: chiamata in arrivo da %s", number or "sconosciuto")
+            if not config.gsm_auto_answer or _gsm["modem"] is None:
+                return
+
+            def _run() -> None:
+                sess = GsmCallSession(config, _gsm["modem"], _gsm_brain())
+                _gsm["session"] = sess
+                sess.run_answer()
+
+            threading.Thread(target=_run, name="gsm-answer", daemon=True).start()
+
+        try:
+            _gsm["modem"] = GsmModem(
+                config.gsm_port, config.gsm_baud,
+                on_incoming_call=_gsm_on_incoming,
+                on_call_ended=_gsm_mark_ended,
+            )
+            _gsm["modem"].open()
+            log.info("Modem GSM abilitato su %s (endpoint /gsm/*)", config.gsm_port)
+        except Exception as e:  # noqa: BLE001 - seriale assente/occupata
+            log.error("Modem GSM non apribile su %s: %s", config.gsm_port, e)
+            _gsm["modem"] = None
+
+        @app.get("/gsm/status")
+        def gsm_status():
+            if _gsm["modem"] is None:
+                return jsonify({"error": "modem non disponibile"}), 503
+            return jsonify(_gsm["modem"].status())
+
+        @app.post("/gsm/call")
+        def gsm_call():
+            if _gsm["modem"] is None:
+                return jsonify({"error": "modem non disponibile"}), 503
+            body = request.get_json(silent=True) or {}
+            number = (body.get("number") or "").strip()
+            if not number:
+                return jsonify({"error": "campo 'number' mancante"}), 400
+
+            def _run() -> None:
+                sess = GsmCallSession(config, _gsm["modem"], _gsm_brain())
+                _gsm["session"] = sess
+                sess.run_outgoing(number, greeting=body.get("greeting") or "Pronto?")
+
+            threading.Thread(target=_run, name="gsm-call", daemon=True).start()
+            return jsonify({"status": "calling", "number": number, "transport": "gsm"})
+
+        @app.post("/gsm/hangup")
+        def gsm_hangup():
+            if _gsm["modem"] is not None:
+                _gsm_mark_ended()
+                _gsm["modem"].hangup()
+            return jsonify({"status": "ok"})
+
     return app
 
 

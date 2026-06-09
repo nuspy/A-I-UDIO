@@ -160,6 +160,25 @@ class Config:
     # scarica via URL (meglio del base64 sul WebSocket, soprattutto per i video).
     gateway_media_port: int = 8772
 
+    # --- Modem GSM/GPRS USB (SIM800C su porta seriale, via CH340) ---
+    # Chiamate cellulari dirette dal PC via comandi AT (alternativa al giro
+    # Bluetooth-HFP). Su SIM800C l'audio e' solo a file/turn-based (CMEDPLAY/CREC);
+    # lo stesso driver controlla anche i moduli 4G (EC25/SIM7600) che hanno audio
+    # USB. Vedi callbridge/gsm_modem.py.
+    gsm_enabled: bool = False              # off finche' non integrato nel flusso chiamate
+    gsm_port: str = "COM6"                 # porta seriale del modem (CH340)
+    gsm_baud: int = 115200
+    # Conversazione turn-based a file (SIM800C): finestra di registrazione per
+    # turno (niente VAD live -> finestra fissa), file su flash del modulo, volume
+    # di riproduzione, attesa risposta dopo il dial. Da rifinire col test SIM.
+    gsm_record_window_s: float = 8.0       # quanto registra l'interlocutore per turno
+    gsm_answer_wait_s: float = 6.0         # attesa che l'altro risponda dopo ATD
+    gsm_tts_file: str = "C:\\tts.amr"      # path (sulla flash del modulo) del TTS da riprodurre
+    gsm_record_file: str = "C:\\rec.amr"   # path (sulla flash) della registrazione CREC
+    gsm_record_id: int = 1                 # id file per AT+CREC (1-99)
+    gsm_play_volume: int = 80              # volume CMEDPLAY (0-100 circa)
+    gsm_auto_answer: bool = True           # risponde da solo alle chiamate in arrivo
+
     # --- Comportamento ---
     poll_status_interval_s: float = 1.0    # frequenza polling /status del telefono
     tts_speed: float = 1.2                 # velocita' di sintesi TTS (1.0 = normale, >1 = piu' veloce)
