@@ -14,6 +14,13 @@ $err  = Join-Path $dir 'ptt.log'
 
 while ($true) {
     $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    # Pulizia orfani: se un precedente supervisore e' stato ucciso, il suo
+    # `main.py all` figlio puo' essere sopravvissuto (Windows non uccide i figli)
+    # e terrebbe occupate le porte 8770-8772. Lo termino prima di rilanciare,
+    # cosi' il restart (anche via Task Scheduler) parte sempre pulito.
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'main\.py\s+all' } |
+        ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }
     Add-Content -Path $life -Value "[$ts] avvio istanza unica (main.py all)"
     try {
         $p = Start-Process -FilePath $py `

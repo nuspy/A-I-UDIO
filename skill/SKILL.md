@@ -227,6 +227,57 @@ nssm start callAPIcall-orchestrator
 
 **⚠️ PITFALL: NSSM StopPending zombie** — `nssm restart` spesso fallisce. Soluzione: script .ps1 che killa il PID, aspetta 4s, pulisce `__pycache__`, e fa `nssm start`.
 
+## Supervisore PTT (sessione utente) — autostart invisibile + auto-restart
+
+### Perché NON è un servizio (verificato empiricamente)
+
+`main.py all` (control server + voice gateway :8771 + media :8772 + **push-to-talk** con overlay/hotkey) **deve girare nella sessione utente**, NON come servizio Windows. Test empirico (`test-service-session0.ps1`, servizio NSSM usa-e-getta in sessione 0):
+
+- ✅ Da servizio (sessione 0) le parti **server** funzionano: control server, gateway WebSocket, media server bindano e rispondono.
+- ✅ Il processo **non crasha** (l'overlay tkinter viene creato senza errori).
+- ❌ **Le hotkey globali NON arrivano**: un hook tastiera (`pynput`) installato in sessione 0 non riceve i tasti della sessione utente (provato premendo il tasto a mano → zero reazioni nel log). L'overlay finirebbe inoltre su un desktop invisibile.
+
+**Conseguenza**: il PTT/overlay/audio locale richiedono la sessione utente. (Le sole parti server *potrebbero* stare in un servizio — vedi NSSM `callAPIcall-orchestrator` che espone `main.py serve` su :8770.)
+
+### Architettura del supervisore (3 livelli, niente SPOF, nessuna finestra)
+
+```
+Task Scheduler "callAPIcall-PTT"  (atlogon + restart-on-failure ogni 1 min)
+   └─ wscript.exe run-ptt-hidden.vbs   (NESSUNA finestra; attende il figlio)
+        └─ powershell run-ptt.ps1       (loop while: rilancia main.py all in 3s se esce)
+             └─ python main.py all       (control + gateway + media + PTT/overlay)
+```
+
+- **Invisibile**: `run-ptt-hidden.vbs` usa `WshShell.Run(cmd, 0, True)` → la PowerShell gira con finestra nascosta; wscript non ha finestra. Tutti e tre i processi hanno `MainWindowHandle = 0`. **Non c'è nessuna finestra da chiudere per errore.**
+- **Auto-restart a due livelli**: il loop in `run-ptt.ps1` riavvia `main.py all` se crasha (~3s); il **Task Scheduler** riavvia l'intero supervisore se muore la PowerShell stessa, tramite un **trigger a tempo che ripete ogni 1 min** (`MSFT_TaskTimeTrigger`, `PT1M`) + `MultipleInstances=IgnoreNew`: ogni minuto prova a partire, se il supervisore è vivo il tick è ignorato, se è morto lo rilancia. **Verificato empiricamente**: ucciso il supervisore, è ripartito da solo in ~30s. Questo chiude il buco "supervisore morto = nessuno lo rimette su" della vecchia chiave Run HKCU.
+  - ⚠️ **Cosa NON funziona** (testato e scartato): il solo `RestartCount`/`RestartInterval` (restart-on-failure) NON tiene vivo un processo lungo; e una ripetizione **innestata sul trigger di logon** non scatta finché non rifai il login. Per il self-heal serve un trigger a **tempo** registrato a sé.
+
+**File**: `call-bridge/run-ptt.ps1` (loop), `call-bridge/run-ptt-hidden.vbs` (launcher invisibile), `call-bridge/install-ptt-task.ps1` (installer del task).
+
+### Installazione (NON richiede admin — task nella sessione utente)
+
+```powershell
+# Installa il task auto-riavviante, rimuove la vecchia chiave Run HKCU e fa lo switchover:
+powershell -ExecutionPolicy Bypass -File C:\Projects\callAPIcall\call-bridge\install-ptt-task.ps1
+
+# Varianti:
+#   -NoStart    installa senza fare lo switchover (partira' al prossimo logon)
+#   -Uninstall  rimuove il task
+```
+
+L'installer: 1) rimuove la chiave Run `HKCU\...\Run\callAPIcall-PTT`; 2) registra il task `callAPIcall-PTT` con **due trigger** — `AtLogOn` (avvio al login) + `Once` con ripetizione `PT1M` (poll di self-heal) — più `MultipleInstances IgnoreNew`, `Hidden`, `LogonType Interactive`, `RunLevel Limited`; 3) ferma i vecchi supervisori + `main.py all` ed avvia il task, verificando il rebind di :8771.
+
+### Gestione
+
+```powershell
+Get-ScheduledTask -TaskName callAPIcall-PTT | Select State        # Ready/Running
+Start-ScheduledTask  -TaskName callAPIcall-PTT                    # avvia ora
+Stop-ScheduledTask   -TaskName callAPIcall-PTT                    # ferma (loop incluso)
+(Get-ScheduledTaskInfo -TaskName callAPIcall-PTT).LastTaskResult  # 267009 = in esecuzione (ok)
+```
+
+**⚠️ Doppio bind su :8770** — sia il servizio NSSM `main.py serve` sia `main.py all` (supervisore) bindano :8770. Convivono (Windows ne riporta uno a caso), ma per evitarlo si può disinstallare il servizio NSSM (`install-service.ps1 -Uninstall`, richiede admin) lasciando solo il supervisore.
+
 ## Configurazione — Parametri modificabili
 
 La configurazione è in `config.json` (nella root del progetto) e può essere sovrascritta da variabili d'ambiente `CALLBRIDGE_*`.
