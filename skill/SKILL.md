@@ -295,20 +295,33 @@ L'audio della chiamata sul SIM800C è **solo analogico** (canali `CHFA`/`CMIC`; 
 - `callbridge/gsm_modem.py` — driver AT (pyserial): `dial/answer/hangup`, URC `RING/+CLIP`, SMS, stato rete/SIM, file system, `play_media`(CMEDPLAY)/`record`(CREC), DTMF. CLI: `python -m callbridge.gsm_modem status|fstest|call <n>|sms <n> "<testo>"|monitor`.
 - `callbridge/gsm_audio.py` — PCM↔AMR-NB via **ffmpeg** (`libopencore_amrnb`).
 - `callbridge/gsm_call.py` — `GsmCallSession`: conversazione **turn-based** (TTS→CMEDPLAY / CREC→STT + cervello Hermes). CLI: `python -m callbridge.gsm_call <numero> [--brain stub|acp|http]`.
-- Orchestratore: endpoint `/gsm/status` · `/gsm/call {number}` · `/gsm/hangup` nel control server (attivi **solo** se `gsm_enabled`; il modem si apre all'avvio e auto-risponde se `gsm_auto_answer`).
+- `callbridge/transport.py` — **selezione automatica del trasporto**: `CallRouter` rileva cosa c'è e sceglie (preferenza GSM, fallback Android); detection di GSM (porta seriale che risponde all'AT + SIM registrata) e Android (app di controllo raggiungibile).
+
+### Selezione automatica del trasporto (GSM preferito, Android fallback)
+Il control server crea un `CallRouter` (se `call_transport != "off"`) che ad ogni avvio e ad ogni chiamata **ri-rileva** i trasporti e sceglie:
+- **gsm** se il modem è presente **e** registrato alla rete (SIM dentro);
+- altrimenti **android** se l'app di controllo è raggiungibile;
+- altrimenti nessuno (errore alla chiamata).
+
+Endpoint del control server (`:8770`):
+- `POST /call {number, voice?, lang?, greeting?, transport?}` — instrada sul trasporto scelto. `transport` ("gsm"/"android") forza scavalcando l'auto-selezione.
+- `POST /hangup` — riaggancia su entrambi i trasporti.
+- `GET /transport[?refresh=1]` — stato del rilevamento + trasporto selezionato.
+
+Le chiamate in **arrivo**: il GSM (se preferito/aperto) auto-risponde via URC RING se `gsm_auto_answer`; l'Android usa il watcher esistente di `CallBridge`.
 
 ### Installazione (sistema)
 1. **Dipendenze Python**: `pyserial` (in `requirements.txt`). `python.exe -m pip install pyserial`.
 2. **ffmpeg** nel PATH con `libopencore_amrnb` (verifica: `ffmpeg -encoders | findstr amr`).
 3. **Driver CH340** (Windows lo installa da solo; altrimenti driver WCH). Il modem appare come `COM<n>` — impostarla in `gsm_port`.
 4. **SIM 2G** (Micro/Nano), **PIN disattivato**. ⚠️ Il SIM800C è **solo 2G**: verificare che l'operatore abbia ancora copertura 2G.
-5. Abilitare con `gsm_enabled: true` in `config.json` (e `gsm_port` corretta), poi riavviare l'orchestratore.
+5. **Nessuna abilitazione manuale**: con `call_transport=auto` (default) il sistema rileva e usa il modem appena è presente **con SIM registrata**; altrimenti ripiega sul telefono Android. La porta si autorileva se cambia (CH340/risposta AT). Per forzare: `call_transport=gsm|android`.
 
 ### Config (config.json / env `CALLBRIDGE_*`)
 | Parametro | Default | Descrizione |
 |---|---|---|
-| `gsm_enabled` | `false` | abilita modem + endpoint `/gsm/*` |
-| `gsm_port` / `gsm_baud` | `COM6` / `115200` | porta seriale del modem |
+| `call_transport` | `auto` | `auto` (preferisce GSM, fallback Android) \| `gsm` \| `android` \| `off` |
+| `gsm_port` / `gsm_baud` | `COM6` / `115200` | porta seriale del modem (autorilevata se non risponde) |
 | `gsm_record_window_s` | `8.0` | finestra di registrazione per turno (niente VAD live) |
 | `gsm_answer_wait_s` | `6.0` | attesa risposta dopo `ATD` |
 | `gsm_auto_answer` | `true` | risponde da solo alle chiamate in arrivo |

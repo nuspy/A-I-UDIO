@@ -165,7 +165,13 @@ class Config:
     # Bluetooth-HFP). Su SIM800C l'audio e' solo a file/turn-based (CMEDPLAY/CREC);
     # lo stesso driver controlla anche i moduli 4G (EC25/SIM7600) che hanno audio
     # USB. Vedi callbridge/gsm_modem.py.
-    gsm_enabled: bool = False              # off finche' non integrato nel flusso chiamate
+    # Selezione automatica del trasporto chiamate (callbridge/transport.py):
+    #   "auto"    = rileva e sceglie (preferisce il chip GSM, fallback Android)
+    #   "gsm"     = forza il modem SIM800C
+    #   "android" = forza il telefono Android (HFP)
+    #   "off"     = nessun routing automatico (comportamento legacy)
+    call_transport: str = "auto"
+    gsm_enabled: bool = False              # (legacy, superato da call_transport)
     gsm_port: str = "COM6"                 # porta seriale del modem (CH340)
     gsm_baud: int = 115200
     # Conversazione turn-based a file (SIM800C): finestra di registrazione per
