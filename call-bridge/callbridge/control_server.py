@@ -60,6 +60,16 @@ def create_app(
     app.config["CB_PTT"] = ptt
     app.config["CB_COPILOT"] = copilot
 
+    # Blueprint della GUI (Control Center): sessioni voce, persone/avatar,
+    # configurazione, stato/controllo componenti, diagnostica per i test guidati.
+    from .api_components import bp as components_bp
+    from .api_config import bp as config_bp
+    from .api_diag import bp as diag_bp
+    from .api_personas import bp as personas_bp
+    from .api_session import bp as session_bp
+    for blueprint in (session_bp, personas_bp, config_bp, components_bp, diag_bp):
+        app.register_blueprint(blueprint)
+
     # --- Router trasporti: sceglie da solo GSM (preferito) vs Android (fallback)
     _gsm_brain_cache: dict = {}
 

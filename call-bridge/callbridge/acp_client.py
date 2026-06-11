@@ -49,6 +49,11 @@ class AcpAgentClient:
         (caricamento tool/MCP) avvengono una volta sola e non alla prima voce."""
         self._ensure_started()
 
+    @property
+    def is_ready(self) -> bool:
+        """True se l'agente e' avviato e il processo WSL e' vivo (per /diag/acp)."""
+        return self._started and self._proc is not None and self._proc.poll() is None
+
     def _start_locked(self) -> None:
         cmd = ["wsl.exe", "-d", self.cfg.acp_wsl_distro, "--",
                "bash", "-lc", self.cfg.acp_wsl_command]

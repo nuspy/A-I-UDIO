@@ -198,6 +198,15 @@ class Config:
     gsm_play_volume: int = 80              # volume CMEDPLAY (0-100 circa)
     gsm_auto_answer: bool = True           # risponde da solo alle chiamate in arrivo
 
+    # --- Controllo componenti dalla GUI (endpoint /components/*) ---
+    # Eseguibile di Handy per start/stop/restart dal Control Center ("" = il
+    # controllo di Handy e' disabilitato).
+    handy_exe_path: str = ""
+    # Comandi (eseguiti in `wsl -d acp_wsl_distro -- bash -lc ...`) per avviare/
+    # fermare il servizio Hermes ("" = controllo disabilitato, solo monitoraggio).
+    hermes_start_cmd: str = ""
+    hermes_stop_cmd: str = ""
+
     # --- Comportamento ---
     poll_status_interval_s: float = 1.0    # frequenza polling /status del telefono
     tts_speed: float = 1.2                 # velocita' di sintesi TTS (1.0 = normale, >1 = piu' veloce)

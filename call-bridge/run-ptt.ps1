@@ -13,6 +13,12 @@ $out  = Join-Path $dir 'ptt.out'
 $err  = Join-Path $dir 'ptt.log'
 
 while ($true) {
+    # Sentinella di stop (scritta da POST /components/main/stop nella GUI):
+    # finche' esiste NON rilanciamo. Lo start dalla GUI cancella il file.
+    if (Test-Path (Join-Path $dir 'ptt.stop')) {
+        Start-Sleep -Seconds 3
+        continue
+    }
     $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     # Pulizia orfani: se un precedente supervisore e' stato ucciso, il suo
     # `main.py all` figlio puo' essere sopravvissuto (Windows non uccide i figli)
