@@ -14,6 +14,7 @@ import {
   getPersonas,
 } from "@/lib/api/bridgeApi";
 import { ttsTest, wavUrlFromBase64 } from "@/lib/api/handyApi";
+import { VirtualCamPreview } from "../VirtualCamPreview";
 
 /**
  * Studio TTS+video: componi un testo, scegli l'identità e falla parlare
@@ -71,6 +72,13 @@ export const StudioSection: React.FC = () => {
 
   const speak = () =>
     run("speak", async () => {
+      // Avvio automatico: se l'avatar e' spento (o attivo con un'altra
+      // identita') lo si porta sull'identita' scelta prima di parlare.
+      // La PRIMA preparazione di un clip richiede minuti (poi e' in cache).
+      if (!avatarReady) {
+        setLastSpeak(null);
+        await avatarStart(selected);
+      }
       const res = await avatarSpeak(text);
       setLastSpeak(
         `Parlato con voce ${res.voice ?? "?"} (${Math.round((res.duration_ms ?? 0) / 100) / 10}s).`,
@@ -152,16 +160,25 @@ export const StudioSection: React.FC = () => {
         <div className="flex items-center gap-3">
           <Button
             onClick={speak}
-            disabled={busy !== null || !avatarReady || !text.trim()}
+            disabled={
+              busy !== null ||
+              !selected ||
+              !text.trim() ||
+              (persona?.clip_count ?? 0) === 0
+            }
             title={
-              avatarReady
-                ? undefined
-                : "Avvia prima l'avatar con l'identità scelta"
+              (persona?.clip_count ?? 0) === 0 && selected
+                ? "L'identità non ha clip video: caricane uno in Identità"
+                : undefined
             }
           >
             <span className="flex items-center gap-1.5">
               <Clapperboard width={14} height={14} />
-              {busy === "speak" ? "Sintesi in corso..." : "Parla con video"}
+              {busy === "speak"
+                ? avatarReady
+                  ? "Sintesi in corso..."
+                  : "Avvio avatar (prima volta: anche minuti)..."
+                : "Parla con video"}
             </span>
           </Button>
 
@@ -189,6 +206,9 @@ export const StudioSection: React.FC = () => {
         {lastSpeak && <p className="text-xs text-green-400">{lastSpeak}</p>}
         {error && <p className="text-sm text-red-400">{error}</p>}
       </div>
+
+      {/* Anteprima live: cio' che Meet/Zoom/Teams vedono dalla camera virtuale */}
+      <VirtualCamPreview active={avatar.running} />
 
       <div className="rounded-lg border border-mid-gray/20 p-4 text-sm text-text/60 flex items-start gap-2">
         <Play width={14} height={14} className="mt-0.5 shrink-0 text-logo-primary" />

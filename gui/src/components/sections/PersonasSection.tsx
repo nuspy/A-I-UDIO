@@ -18,6 +18,7 @@ import {
   uploadPersonaClip,
 } from "@/lib/api/bridgeApi";
 import { listClonedVoices } from "@/lib/api/handyApi";
+import { VirtualCamPreview } from "../VirtualCamPreview";
 
 /** Voci stock Kokoro proposte accanto alle clonate (subset utile). */
 const STOCK_VOICES = [
@@ -329,6 +330,9 @@ export const PersonasSection: React.FC = () => {
       )}
 
       {error && <p className="text-sm text-red-400">{error}</p>}
+
+      {/* Anteprima live della camera virtuale quando un'identità è attiva */}
+      {avatar.running && <VirtualCamPreview active={avatar.running} />}
     </div>
   );
 };
