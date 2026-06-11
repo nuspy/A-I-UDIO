@@ -56,7 +56,9 @@ avatar/cache/
 avatar/__pycache__/
 
 # --- Driver di terze parti scaricati (SimTech ecc.) ---
-drivers/
+drivers/*
+# ...tranne il filtro virtual camera estratto (deployment senza OBS)
+!drivers/obs-virtualcam/
 
 # --- Pagine web salvate per consultazione ---
 *Manuals+*.html
