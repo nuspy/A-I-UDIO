@@ -122,8 +122,13 @@ def _start_gateway_thread(cfg: Config, log: logging.Logger) -> None:
     log.info("Voice gateway avviato (ws://%s:%d)", cfg.gateway_host, cfg.gateway_port)
 
 
-def _run_ptt_mainloop(cfg: Config, log: logging.Logger) -> None:
-    """PTT ricco (overlay + F1/F2/F3) sul thread principale (bloccante)."""
+def _build_ptt(cfg: Config, log: logging.Logger):
+    """Costruisce overlay + copilota + manager PTT (senza avviare nulla).
+
+    Separato da `_run_ptt_mainloop` cosi' `_cmd_all` puo' passare manager e
+    copilota al control server (endpoint /session/* e /copilot/* della GUI)
+    PRIMA di bloccarsi sul mainloop tkinter.
+    """
     from callbridge.ptt import PushToTalkManager
     from callbridge.ptt_overlay import BrainOverlay
 
@@ -143,6 +148,12 @@ def _run_ptt_mainloop(cfg: Config, log: logging.Logger) -> None:
         copilot = CopilotController(cfg, brain_copilot, overlay)
     manager = PushToTalkManager(cfg, brain_full, brain_limited,
                                 overlay=overlay, copilot=copilot)
+    return overlay, manager, copilot
+
+
+def _run_ptt_mainloop(cfg: Config, log: logging.Logger, prebuilt=None) -> None:
+    """PTT ricco (overlay + F1/F2/F3) sul thread principale (bloccante)."""
+    overlay, manager, copilot = prebuilt or _build_ptt(cfg, log)
     manager.start()
     print(f"Push-to-talk: {cfg.push_to_talk_hotkey}=agente completo (casse), "
           f"{cfg.push_to_talk_hotkey_fullduplex}=completo (cuffie), "
@@ -177,9 +188,15 @@ def _cmd_all(cfg: Config) -> None:
 
     log = logging.getLogger("callbridge")
 
+    # Il PTT viene costruito PRIMA del control server: cosi' gli endpoint
+    # /session/* e /copilot/* della GUI operano sulla stessa istanza delle
+    # hotkey (overlay incluso), non su un duplicato.
+    prebuilt = _build_ptt(cfg, log)
+    overlay, manager, copilot = prebuilt
+
     def _serve() -> None:
         try:
-            run_server(cfg, start_ptt=False)
+            run_server(cfg, start_ptt=False, ptt=manager, copilot=copilot)
         except Exception as e:  # noqa: BLE001 - non far cadere il processo
             log.error("Control server terminato con errore: %s", e)
 
@@ -201,7 +218,7 @@ def _cmd_all(cfg: Config) -> None:
     log.info("Keep-alive modelli Handy avviato (precarico + ping ogni 600s)")
 
     _start_gateway_thread(cfg, log)
-    _run_ptt_mainloop(cfg, log)
+    _run_ptt_mainloop(cfg, log, prebuilt=prebuilt)
 
 
 def main() -> None:

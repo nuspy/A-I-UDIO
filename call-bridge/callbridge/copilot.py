@@ -526,6 +526,11 @@ class CopilotController:
         self._session: CopilotSession | None = None
         self._window: CopilotWindow | None = None
 
+    @property
+    def is_active(self) -> bool:
+        """True se la finestra/sessione copilota e' aperta (per la GUI)."""
+        return self._session is not None
+
     def toggle(self) -> None:
         with self._lock:
             if self._session is None:

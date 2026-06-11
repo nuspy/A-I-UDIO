@@ -37,14 +37,28 @@ from .stubs import StubHermes
 log = logging.getLogger("callbridge.control")
 
 
-def create_app(config: Config, bridge: CallBridge | None = None) -> Flask:
+def create_app(
+    config: Config,
+    bridge: CallBridge | None = None,
+    ptt: PushToTalkManager | None = None,
+    copilot=None,
+) -> Flask:
     """Costruisce l'app Flask del server di controllo.
 
     `bridge` puo' essere passato dall'esterno (es. per condividere Hermes
     vero); se assente ne viene creato uno con lo StubHermes.
+
+    `ptt` e `copilot` sono il PushToTalkManager e il CopilotController
+    dell'istanza unica (`main.py all`): servono agli endpoint /session/* e
+    /copilot/* (GUI). Se assenti quegli endpoint rispondono 503.
     """
     app = Flask(__name__)
     bridge = bridge or CallBridge(config, StubHermes())
+    # Riferimenti condivisi per i blueprint (sessioni, copilota, avatar, diag).
+    app.config["CB_CONFIG"] = config
+    app.config["CB_BRIDGE"] = bridge
+    app.config["CB_PTT"] = ptt
+    app.config["CB_COPILOT"] = copilot
 
     # --- Router trasporti: sceglie da solo GSM (preferito) vs Android (fallback)
     _gsm_brain_cache: dict = {}
@@ -71,11 +85,22 @@ def create_app(config: Config, bridge: CallBridge | None = None) -> Flask:
 
     @app.before_request
     def _auth_gate():
+        # Preflight CORS: il browser non allega l'Authorization alle OPTIONS.
+        if request.method == "OPTIONS":
+            return ("", 204)
         if request.path == "/health":
             return None
         if not _authorized():
             return jsonify({"error": "unauthorized"}), 401
         return None
+
+    @app.after_request
+    def _cors(resp):
+        # Il Control Center (webview Tauri) chiama queste API con fetch.
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+        return resp
 
     @app.get("/health")
     def health():
@@ -187,6 +212,8 @@ def run_server(
     config: Config,
     bridge: CallBridge | None = None,
     start_ptt: bool = True,
+    ptt: PushToTalkManager | None = None,
+    copilot=None,
 ) -> None:
     """Avvia il server di controllo, il watcher delle chiamate in arrivo e il
     push-to-talk (bloccante).
@@ -229,11 +256,13 @@ def run_server(
         if hasattr(brain_full, "warm_up"):
             import threading
             threading.Thread(target=brain_full.warm_up, name="acp-warmup", daemon=True).start()
-        PushToTalkManager(config, brain_full, brain_limited).start()
+        manager = PushToTalkManager(config, brain_full, brain_limited)
+        manager.start()
+        ptt = ptt or manager  # esponi anche /session/* in modalita' standalone
     else:
         log.info("Push-to-talk disabilitato (push_to_talk_enabled=false)")
 
-    app = create_app(config, bridge)
+    app = create_app(config, bridge, ptt=ptt, copilot=copilot)
     log.info(
         "Control server in ascolto su http://%s:%d",
         config.control_host,

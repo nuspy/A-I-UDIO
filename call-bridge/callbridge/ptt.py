@@ -48,6 +48,8 @@ class PushToTalkManager:
         self._session_end = None
         self._lock = threading.Lock()
         self._listener: keyboard.GlobalHotKeys | None = None
+        # Modalita' della sessione corrente: "half" | "full" | "limited" | None.
+        self._mode: str | None = None
 
     def start(self) -> None:
         """Registra le hotkey globali (non bloccante).
@@ -62,9 +64,12 @@ class PushToTalkManager:
         hk_f2 = self._to_pynput(self.cfg.push_to_talk_hotkey_fullduplex)
         hk_f3 = self._to_pynput(self.cfg.push_to_talk_hotkey_limited)
         hotkeys = {
-            hk_f1: lambda: self._toggle(self.brain_full, half_duplex=True),
-            hk_f2: lambda: self._toggle(self.brain_full, half_duplex=False),
-            hk_f3: lambda: self._toggle(self.brain_limited, half_duplex=True),
+            hk_f1: lambda: self._toggle(self.brain_full, half_duplex=True,
+                                        mode="half"),
+            hk_f2: lambda: self._toggle(self.brain_full, half_duplex=False,
+                                        mode="full"),
+            hk_f3: lambda: self._toggle(self.brain_limited, half_duplex=True,
+                                        mode="limited"),
         }
         # Shift+F4: copilota da conversazione (apre/chiude la finestra).
         if self.copilot is not None:
@@ -96,16 +101,59 @@ class PushToTalkManager:
         if self.copilot is not None:
             self.copilot.toggle()
 
+    # --- API programmatica (control server / GUI) -------------------------
+
+    def start_session(self, mode: str) -> tuple[bool, str]:
+        """Avvia una sessione come le hotkey, ma IDEMPOTENTE (niente toggle:
+        se una sessione e' gia' attiva NON la chiude — evita che una chiamata
+        API spenga la sessione appena aperta dall'utente con la hotkey).
+
+        mode: "half" (≡F1, casse), "full" (≡F2, cuffie), "limited" (≡F3).
+        Ritorna (ok, dettaglio): dettaglio = mode oppure il motivo del rifiuto.
+        """
+        if mode not in ("half", "full", "limited"):
+            return False, f"modalita' sconosciuta: {mode}"
+        brain = self.brain_limited if mode == "limited" else self.brain_full
+        with self._lock:
+            if self._session is not None:
+                return False, "session_active"
+            self._start_session_locked(brain, half_duplex=(mode != "full"),
+                                       mode=mode)
+            if self._session is None:
+                # modelli Handy non pronti o device audio non disponibili
+                return False, "start_failed"
+        return True, mode
+
+    def stop_session(self) -> bool:
+        """Chiude la sessione attiva (se c'e'). Ritorna True se c'era."""
+        with self._lock:
+            had = self._session is not None
+            self._stop_session_locked()
+        return had
+
+    def session_state(self) -> dict:
+        """Stato per la GUI: {active, mode, phase}. La fase replica la logica
+        dell'overlay (speaking > reasoning > listening)."""
+        with self._lock:
+            s = self._session
+            if s is None:
+                return {"active": False, "mode": None, "phase": "idle"}
+            phase = ("speaking" if s._tts_active.is_set()
+                     else ("reasoning" if s._processing.is_set()
+                           else "listening"))
+            return {"active": True, "mode": self._mode, "phase": phase}
+
     # --- gestione sessione -----------------------------------------------
 
-    def _toggle(self, brain, half_duplex: bool) -> None:
+    def _toggle(self, brain, half_duplex: bool, mode: str) -> None:
         with self._lock:
             if self._session is None:
-                self._start_session_locked(brain, half_duplex)
+                self._start_session_locked(brain, half_duplex, mode=mode)
             else:
                 self._stop_session_locked()
 
-    def _start_session_locked(self, brain, half_duplex: bool) -> None:
+    def _start_session_locked(self, brain, half_duplex: bool,
+                              mode: str | None = None) -> None:
         in_idx = self.cfg.ptt_input_device   # None = device di default dell'OS
         out_idx = self.cfg.ptt_output_device
         # Assicura che i modelli TTS (e STT) siano caricati in Handy: la
@@ -142,6 +190,7 @@ class PushToTalkManager:
             half_duplex=half_duplex,
         )
         self._session = session
+        self._mode = mode or ("half" if half_duplex else "full")
         # Overlay a 3 stati: ascolto (blu) -> reasoning (ambra, a registrazione
         # finita mentre Hermes elabora) -> parla (viola, mentre il TTS riproduce).
         if self.overlay is not None:
@@ -163,6 +212,7 @@ class PushToTalkManager:
             with self._lock:
                 if self._session is session:
                     self._session = None
+                    self._mode = None
                     if self.overlay is not None:
                         self.overlay.set_state_fn(lambda: "hidden")
 
@@ -175,6 +225,7 @@ class PushToTalkManager:
             log.info("Push-to-talk: sessione chiusa")
             self._session.stop()
             self._session = None
+            self._mode = None
             if self.overlay is not None:
                 self.overlay.set_state_fn(lambda: "hidden")
             if self._session_end is not None:
