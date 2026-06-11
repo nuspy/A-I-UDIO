@@ -37,6 +37,10 @@ class AvatarClient:
         self._lock = threading.Lock()
         self._ready = threading.Event()
         self._persona_ready = threading.Event()
+        # Errore emesso dal worker durante la preparazione: sblocca start()
+        # SUBITO invece di lasciarlo in attesa fino al timeout (10 min).
+        self._persona_error = threading.Event()
+        self.last_error: str | None = None
 
     # --- archivio -----------------------------------------------------------
 
@@ -66,17 +70,30 @@ class AvatarClient:
 
     def start(self, persona: str) -> bool:
         """Avvia il worker (se serve) e carica la persona. Bloccante fino a
-        persona pronta (la PRIMA preparazione di un clip richiede minuti)."""
+        persona pronta (la PRIMA preparazione di un clip richiede minuti).
+        Su errore del worker ritorna subito False (dettaglio in last_error)."""
         with self._lock:
+            self.last_error = None
             if not self._ensure_worker():
+                self.last_error = self.last_error or "worker non avviabile (vedi log)"
                 return False
             self._persona_ready.clear()
+            self._persona_error.clear()
             pdir = str(self.avatar_root() / "persone" / persona)
             self._send({"cmd": "persona", "dir": pdir})
-        ok = self._persona_ready.wait(timeout=self.cfg.avatar_prepare_timeout_s)
-        if not ok:
-            log.error("Avatar: persona '%s' non pronta entro il timeout", persona)
-        return ok
+        deadline = self.cfg.avatar_prepare_timeout_s
+        step = 0.5
+        waited = 0.0
+        while waited < deadline:
+            if self._persona_ready.wait(timeout=step):
+                return True
+            if self._persona_error.is_set():
+                log.error("Avatar: persona '%s' fallita: %s", persona, self.last_error)
+                return False
+            waited += step
+        self.last_error = f"persona non pronta entro {deadline:.0f}s"
+        log.error("Avatar: persona '%s' non pronta entro il timeout", persona)
+        return False
 
     def speak_wav(self, wav_path: str) -> None:
         """Riproduce la risposta (video lip-sync + audio) — non bloccante."""
@@ -151,6 +168,8 @@ class AvatarClient:
                          msg.get("clip"), msg.get("frames"))
                 self._persona_ready.set()
             elif ev == "error":
+                self.last_error = str(msg.get("message") or "errore del worker")
+                self._persona_error.set()
                 log.error("Avatar: %s", msg.get("message"))
             else:
                 log.debug("Avatar: evento %s", msg)

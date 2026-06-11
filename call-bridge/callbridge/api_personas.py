@@ -204,7 +204,8 @@ def avatar_start():
     if ok:
         avatar._active_persona = persona  # per /avatar/state e i 409
         return jsonify({"status": "ok", "persona": persona})
-    return jsonify({"error": "avvio avatar fallito (vedi log)"}), 502
+    return jsonify({"error": avatar.last_error
+                    or "avvio avatar fallito (vedi log)"}), 502
 
 
 @bp.post("/avatar/stop")

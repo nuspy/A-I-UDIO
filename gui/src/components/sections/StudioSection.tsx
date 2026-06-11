@@ -83,8 +83,9 @@ export const StudioSection: React.FC = () => {
         <h1 className="text-xl font-semibold mb-2">Studio TTS + video</h1>
         <p className="text-sm text-text/60">
           Prova le identità: scrivi un testo e falle parlare con il loro
-          video (lipsync MuseTalk). Il video appare nella finestra dell'avatar
-          / webcam virtuale (OBS), non in questa app.
+          video (lipsync MuseTalk). Il video esce direttamente sulla webcam
+          virtuale "OBS Virtual Camera" — non serve aprire OBS, né questa app
+          mostra il video.
         </p>
       </div>
 
@@ -192,9 +193,12 @@ export const StudioSection: React.FC = () => {
       <div className="rounded-lg border border-mid-gray/20 p-4 text-sm text-text/60 flex items-start gap-2">
         <Play width={14} height={14} className="mt-0.5 shrink-0 text-logo-primary" />
         <p>
-          Per usare l'avatar in una videocall: avvia OBS, aggiungi la finestra
-          dell'avatar come sorgente, premi "Avvia camera virtuale" e scegli
-          "OBS Virtual Camera" come webcam in Meet/Zoom/Teams.
+          Per usare l'avatar in una videocall: avvia l'avatar con l'identità
+          scelta e in Meet/Zoom/Teams seleziona <b>"OBS Virtual Camera"</b>{" "}
+          come webcam. Tutto qui: il worker pubblica i frame direttamente
+          sulla camera virtuale (OBS non deve essere aperto). Per verificare
+          il video senza una call, apri l'app Fotocamera di Windows e scegli
+          la stessa camera.
         </p>
       </div>
     </div>
