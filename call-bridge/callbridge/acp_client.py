@@ -102,6 +102,7 @@ class AcpAgentClient:
         if self._proc is not None:
             try:
                 self._proc.terminate()
+                self._proc.wait(timeout=3.0)
             except Exception:  # noqa: BLE001
                 pass
             self._proc = None
@@ -206,10 +207,16 @@ class AcpAgentClient:
 
         `preamble` sovrascrive il preambolo vocale di default (usato es. dal
         copilota, che ha istruzioni diverse). None = `cfg.acp_voice_preamble`.
+
+        Se il chiamante abbandona l'iteratore (barge-in/stop) o si va in
+        timeout, il turno viene CANCELLATO lato agente (`session/cancel`):
+        senza, i chunk del turno vecchio (che non hanno un id di richiesta)
+        finirebbero pronunciati nel turno successivo.
         """
         with self._lock:
             if not self._ensure_started():
                 return
+            self._drain_stale()
             pre = self.cfg.acp_voice_preamble if preamble is None else preamble
             prompt_text = (pre or "") + text
             rid = self._nid()
@@ -218,28 +225,70 @@ class AcpAgentClient:
                 "prompt": [{"type": "text", "text": prompt_text}],
             }, mid=rid)
 
-            deadline = time.monotonic() + self.cfg.acp_response_timeout_s
-            while time.monotonic() < deadline:
-                if self._proc is None or self._proc.poll() is not None:
-                    log.error("ACP: processo terminato durante la risposta")
-                    return
-                try:
-                    msg = self._inbox.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if msg.get("method") == "session/update":
-                    upd = (msg.get("params") or {}).get("update") or {}
-                    if upd.get("sessionUpdate") == "agent_message_chunk":
-                        content = upd.get("content") or {}
-                        t = str(content.get("text") or "") if isinstance(content, dict) else ""
-                        if t:
-                            yield t
-                    continue
-                if self._handle_reverse(msg):
-                    continue
-                if msg.get("id") == rid:
-                    if "error" in msg:
-                        log.error("ACP prompt: %s", msg["error"])
-                    return  # fine turno (stopReason)
-            log.warning("ACP: timeout risposta dopo %.0fs",
-                        self.cfg.acp_response_timeout_s)
+            finished = False
+            try:
+                deadline = time.monotonic() + self.cfg.acp_response_timeout_s
+                while time.monotonic() < deadline:
+                    if self._proc is None or self._proc.poll() is not None:
+                        log.error("ACP: processo terminato durante la risposta")
+                        finished = True
+                        return
+                    try:
+                        msg = self._inbox.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if msg.get("method") == "session/update":
+                        upd = (msg.get("params") or {}).get("update") or {}
+                        if upd.get("sessionUpdate") == "agent_message_chunk":
+                            content = upd.get("content") or {}
+                            t = str(content.get("text") or "") if isinstance(content, dict) else ""
+                            if t:
+                                yield t
+                        continue
+                    if self._handle_reverse(msg):
+                        continue
+                    if msg.get("id") == rid:
+                        if "error" in msg:
+                            log.error("ACP prompt: %s", msg["error"])
+                        finished = True
+                        return  # fine turno (stopReason)
+                log.warning("ACP: timeout risposta dopo %.0fs",
+                            self.cfg.acp_response_timeout_s)
+            finally:
+                if not finished:
+                    self._cancel_turn(rid)
+
+    def _drain_stale(self) -> None:
+        """Scarta update/risposte rimasti in coda da un turno precedente
+        (rispondendo comunque alle eventuali richieste inverse)."""
+        n = 0
+        try:
+            while True:
+                msg = self._inbox.get_nowait()
+                if not self._handle_reverse(msg):
+                    n += 1
+        except queue.Empty:
+            pass
+        if n:
+            log.debug("ACP: scartati %d messaggi stantii del turno precedente", n)
+
+    def _cancel_turn(self, rid: int) -> None:
+        """Turno abbandonato (barge-in/stop/timeout): chiede all'agente di
+        interrompere e attende (breve) la chiusura del prompt in corso."""
+        try:
+            self._send("session/cancel", {"sessionId": self._session_id})
+        except Exception as e:  # noqa: BLE001 - processo morto
+            log.debug("ACP cancel: %s", e)
+            return
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if self._proc is None or self._proc.poll() is not None:
+                return
+            try:
+                msg = self._inbox.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self._handle_reverse(msg):
+                continue
+            if msg.get("id") == rid:
+                return  # stopReason (cancelled): turno chiuso pulito

@@ -34,17 +34,17 @@ import queue
 import re
 import threading
 import time
-from collections.abc import Iterator
 
 import numpy as np
 
+from .brains import make_full_brain, respond_stream
 from .config import Config
-from .stt_client import HandySttClient
+from .handy_client import ensure_models_loaded
+from .stt_client import STT_RATE, HandySttClient
 from .tts_client import HandyTtsClient
+from .util import coalesce_utterances, drain_queue
 
 log = logging.getLogger("callbridge.gateway")
-
-STT_RATE = 16000
 
 
 def _pcm16_to_f32(raw: bytes) -> np.ndarray:
@@ -57,55 +57,19 @@ def _f32_to_pcm16(samples: np.ndarray) -> bytes:
 
 
 def _normalize_audio(samples: np.ndarray) -> np.ndarray:
-    """Normalizza l'audio: rimuove DC offset e normalizza ampiezza a -1/+1.
-    
-    Migliora la qualità della trascrizione STT eliminando rumore di fondo
-    e garantendo che il segnale sia nel range corretto per il modello.
+    """Toglie il DC offset e attenua SOLO se il segnale clippa.
+
+    Mai amplificare: portare un blocco quasi muto a fondo scala trasforma il
+    rumore di fondo in "voce" per lo STT (allucinazioni nella trascrizione),
+    e un guadagno diverso per blocco da 100 ms introduce discontinuita'.
     """
-    # Rimuovi DC offset (media)
+    if samples.size == 0:
+        return samples
     samples = samples - np.mean(samples)
-    
-    # Normalizza ampiezza a -1/+1
-    max_val = np.max(np.abs(samples))
-    if max_val > 0.01:  # Evita divisione per zero se audio troppo silenzioso
-        samples = samples / max_val
-    else:
-        # Se l'audio è quasi muto, restituisci array zero
-        return samples * 0.5
-    
+    peak = float(np.max(np.abs(samples)))
+    if peak > 1.0:
+        samples = samples / peak
     return samples
-
-
-def _make_brain(cfg: Config):
-    """Crea il 'cervello' (stesso di F1): ACP full agent, HTTP o stub."""
-    if cfg.acp_enabled:
-        from .acp_client import AcpAgentClient
-        log.info("Gateway: cervello = agente completo via ACP")
-        return AcpAgentClient(cfg)
-    if cfg.hermes_mode == "http":
-        from .hermes_client import HermesClient
-        log.info("Gateway: cervello = Hermes HTTP (%s)", cfg.hermes_base_url)
-        return HermesClient(cfg)
-    from .stubs import StubHermes
-    log.info("Gateway: cervello = stub (eco locale)")
-    return StubHermes()
-
-
-def _respond_stream(brain, text: str, cfg: Config) -> Iterator[str]:
-    """Yielda i chunk di risposta dal cervello, qualunque sia il suo tipo."""
-    from .hermes_client import HermesClient, HermesSession
-    if isinstance(brain, HermesClient):
-        import uuid
-        sid = f"app-{uuid.uuid4().hex[:12]}"
-        brain.notify_outgoing(sid, "(app)", cfg.default_voice, cfg.default_lang)
-        session = HermesSession(brain, sid, "OUTGOING")
-        try:
-            yield from session.respond(text)
-        finally:
-            session.end()
-    else:
-        # AcpAgentClient / StubHermes: respond(text) -> Iterator[str]
-        yield from brain.respond(text)
 
 
 # Tag che Hermes inserisce nel testo per allegare media: [[media:image:SRC]]
@@ -194,9 +158,12 @@ class _Connection:
         """Hermes -> filtro tag media -> testo all'app + TTS; media -> URL all'app."""
         rf = _ReplyFilter()
         try:
-            for chunk in _respond_stream(self.brain, self._with_attachment(utterance), self.cfg):
+            for chunk in respond_stream(self.brain, self._with_attachment(utterance),
+                                        self.cfg, session_tag="app"):
                 if bargein and bargein():
                     return
+                if not isinstance(chunk, str):
+                    continue  # metadati (es. voice_change): non sono testo da leggere
                 safe, media = rf.feed(chunk)
                 for kind, src in media:
                     self._emit_media(kind, src)
@@ -219,12 +186,8 @@ class _Connection:
         if not self._authenticate():
             return
         # 2) assicura modelli TTS caricati in Handy
-        try:
-            import requests
-            requests.post(self.cfg.handy_base_url() + "/models/load",
-                          json={"tts": True}, timeout=180)
-        except Exception as e:  # noqa: BLE001
-            log.warning("Gateway: preload modelli fallito: %s", e)
+        if not ensure_models_loaded(self.cfg):
+            log.warning("Gateway: preload modelli fallito (Handy non pronto?)")
         # 3) apri STT/TTS verso Handy (riusati per tutti i turni)
         self.stt = HandySttClient(self.cfg.handy_stt_url())
         self.tts = HandyTtsClient(self.cfg.handy_tts_url())
@@ -293,7 +256,7 @@ class _Connection:
         voice = start.get("voice") or self.cfg.default_voice
         in_rate = int(start.get("sample_rate") or STT_RATE)
         self.tts.configure(voice=voice, lang=lang)
-        self._drain_stt()
+        drain_queue(self.stt.utterances)
 
         # 1) raccogli audio fino a fine turno (testo COMPLETO, non solo le prime parole)
         utterance = self._capture_utterance(mode, in_rate)
@@ -325,7 +288,7 @@ class _Connection:
         voice = start.get("voice") or self.cfg.default_voice
         in_rate = int(start.get("sample_rate") or STT_RATE)
         self.tts.configure(voice=voice, lang=lang)
-        self._drain_stt()
+        drain_queue(self.stt.utterances)
         stop = threading.Event()
 
         def _receiver() -> None:
@@ -363,7 +326,8 @@ class _Connection:
                     first = self.stt.utterances.get(timeout=0.4)
                 except queue.Empty:
                     continue
-                utterance = self._coalesce(first)
+                utterance = coalesce_utterances(self.stt.utterances, first,
+                                                self.cfg.ptt_turn_pause_s, stop=stop)
                 if not utterance:
                     continue
                 self._send_json({"type": "transcript", "text": utterance})
@@ -376,7 +340,7 @@ class _Connection:
                 # se interrotti da barge-in: svuota l'audio residuo e avvisa l'app;
                 # altrimenti segnala la fine del turno (l'app torna "in ascolto").
                 if not self.stt.utterances.empty():
-                    self._drain_tts()
+                    drain_queue(self.tts.audio)
                     self._send_json({"type": "interrupt"})
                 else:
                     self._send_json({"type": "turn_done"})
@@ -457,19 +421,6 @@ class _Connection:
                     self.stt.send_audio(np.zeros(STT_RATE // 2, dtype=np.float32))
         return " ".join(pieces).strip()
 
-    def _coalesce(self, first: str) -> str:
-        """Unisce i segmenti STT ravvicinati (entro ptt_turn_pause_s) in un enunciato."""
-        text = first
-        pause = self.cfg.ptt_turn_pause_s
-        while True:
-            try:
-                more = self.stt.utterances.get(timeout=pause)
-                if more:
-                    text = f"{text} {more}".strip()
-            except queue.Empty:
-                break
-        return text
-
     def _forward_tts_audio(self, barge_in=None,
                            start_timeout: float = 20.0, quiet: float = 2.0) -> None:
         """Inoltra all'app TUTTI i segmenti audio TTS fino a fine sintesi.
@@ -525,25 +476,6 @@ class _Connection:
         for i in range(0, len(pcm), chunk_bytes):
             self.ws.send(pcm[i:i + chunk_bytes])
 
-    def _send_audio_seg(self, seg) -> None:
-        self._send_json({"type": "audio_start", "sample_rate": seg.sample_rate})
-        self._send_pcm(seg.samples)
-        self._send_json({"type": "audio_end"})
-
-    def _drain_stt(self) -> None:
-        try:
-            while True:
-                self.stt.utterances.get_nowait()
-        except queue.Empty:
-            pass
-
-    def _drain_tts(self) -> None:
-        try:
-            while True:
-                self.tts.audio.get_nowait()
-        except queue.Empty:
-            pass
-
     def _close(self) -> None:
         if self.stt is not None:
             self.stt.close()
@@ -563,7 +495,7 @@ def run_gateway(cfg: Config) -> None:
     except OSError as e:  # porta occupata: i media non funzioneranno, ma la voce sì
         log.error("Media server non avviato (%s): media disabilitati", e)
 
-    brain = _make_brain(cfg)
+    brain = make_full_brain(cfg, label="gateway")
 
     def handler(ws):
         try:

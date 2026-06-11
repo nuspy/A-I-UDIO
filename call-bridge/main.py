@@ -85,35 +85,22 @@ def _cmd_serve(cfg: Config) -> None:
 
 
 def _build_brains(cfg: Config, log: logging.Logger):
-    """Crea (brain_full, brain_limited) per il push-to-talk.
+    """Crea (brain_full, brain_limited, brain_copilot) per il push-to-talk.
 
     - COMPLETO (F1/F2): agente Hermes via ACP (tool/azioni) se abilitato,
       altrimenti il modello scelto da hermes_mode.
     - LIMITATO (F3, simulazione telefonate): phone server HTTP / stub.
+    - COPILOTA (Shift+F4): istanza dedicata (l'ACP parte lazy alla 1a
+      attivazione) per non mischiare il contesto col PTT.
     """
-    from callbridge.acp_client import AcpAgentClient
-    from callbridge.hermes_client import HermesClient
+    from callbridge.brains import make_full_brain, make_limited_brain
 
-    if cfg.acp_enabled:
-        log.info("Push-to-talk: agente completo via ACP (%s)", cfg.acp_wsl_distro)
-        brain_full = AcpAgentClient(cfg)
-    elif cfg.hermes_mode == "http":
-        brain_full = HermesClient(cfg)
-    else:
-        brain_full = StubHermes()
-
-    brain_limited = HermesClient(cfg) if cfg.hermes_mode == "http" else StubHermes()
-
-    # Cervello COPILOTA (Shift+F4): istanza dedicata (l'ACP parte lazy alla 1a
-    # attivazione) per non mischiare il contesto col PTT.
+    brain_full = make_full_brain(cfg, label="ptt")
+    brain_limited = make_limited_brain(cfg)
     brain_copilot = None
     if cfg.copilot_enabled:
-        if cfg.copilot_use_acp and cfg.acp_enabled:
-            brain_copilot = AcpAgentClient(cfg)
-        elif cfg.hermes_mode == "http":
-            brain_copilot = HermesClient(cfg)
-        else:
-            brain_copilot = StubHermes()
+        brain_copilot = (make_full_brain(cfg, label="copilota")
+                         if cfg.copilot_use_acp else make_limited_brain(cfg))
     return brain_full, brain_limited, brain_copilot
 
 
@@ -141,6 +128,12 @@ def _run_ptt_mainloop(cfg: Config, log: logging.Logger) -> None:
     from callbridge.ptt_overlay import BrainOverlay
 
     brain_full, brain_limited, brain_copilot = _build_brains(cfg, log)
+    # Scalda l'agente ACP in background: cosi' il PRIMO F1 non paga i ~65s di
+    # avvio agente (tool/MCP) -> prima risposta rapida invece che lunghissima.
+    if hasattr(brain_full, "warm_up"):
+        import threading
+        threading.Thread(target=brain_full.warm_up, name="acp-warmup", daemon=True).start()
+        log.info("Warm-up agente ACP avviato in background")
     # L'overlay (tkinter) DEVE girare sul thread principale: gli prendiamo il
     # mainloop. Hotkey/sessioni girano su thread separati e aggiornano lo stato.
     overlay = BrainOverlay()
@@ -192,6 +185,20 @@ def _cmd_all(cfg: Config) -> None:
 
     threading.Thread(target=_serve, name="control-server", daemon=True).start()
     log.info("Control server avviato (http://%s:%d)", cfg.control_host, cfg.control_port)
+
+    # Keep-alive modelli Handy: precarica all'avvio e ripinga periodicamente, cosi'
+    # restano SEMPRE in VRAM (niente unload da inattivita' a 900s -> niente ricarica
+    # lenta quando parte la conversazione col PTT).
+    def _models_keepalive() -> None:
+        import time
+
+        from callbridge.handy_client import ensure_models_loaded
+        while True:
+            ensure_models_loaded(cfg, stt_model=cfg.default_stt_model, tts=True)
+            time.sleep(600)  # < idle_unload (900s)
+
+    threading.Thread(target=_models_keepalive, name="models-keepalive", daemon=True).start()
+    log.info("Keep-alive modelli Handy avviato (precarico + ping ogni 600s)")
 
     _start_gateway_thread(cfg, log)
     _run_ptt_mainloop(cfg, log)

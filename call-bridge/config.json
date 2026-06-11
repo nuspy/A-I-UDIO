@@ -23,7 +23,7 @@
 
   "hermes_base_url": "http://127.0.0.1:8780",
   "hermes_mode": "http",
-  "acp_enabled": false,
+  "acp_enabled": true,
 
   "barge_in_enabled": true,
   "barge_in_energy_threshold": 0.02,

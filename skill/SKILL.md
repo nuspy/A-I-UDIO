@@ -282,7 +282,7 @@ Stop-ScheduledTask   -TaskName callAPIcall-PTT                    # ferma (loop 
 
 ## Modem GSM/GPRS USB (SIM800C) — chiamate dirette dal PC
 
-Trasporto **alternativo** al giro Bluetooth-HFP: un modem USB **SIMCom SIM800C** (chip **CH340**, porta seriale `COM6` @115200) fa **chiamate/SMS/GPRS direttamente dal PC** via comandi AT, senza il telefono Android. Off di default (`gsm_enabled=false`). Lo stesso strato AT controlla anche i moduli 4G (Quectel EC25 / SIMCom SIM7600).
+Trasporto **alternativo** al giro Bluetooth-HFP: un modem USB **SIMCom SIM800C** (chip **CH340**, porta seriale `COM6` @115200) fa **chiamate/SMS/GPRS direttamente dal PC** via comandi AT, senza il telefono Android. Attivato dalla selezione automatica del trasporto (`call_transport`, default `auto`). Lo stesso strato AT controlla anche i moduli 4G (Quectel EC25 / SIMCom SIM7600).
 
 ### ⚠️ Limite audio del SIM800C (verificato dal firmware)
 L'audio della chiamata sul SIM800C è **solo analogico** (canali `CHFA`/`CMIC`; pin MIC/SPK **non esposti** su questa scheda) e **non passa su USB**: niente scheda audio USB, niente stream PCM live sulla seriale (`CPCMREG`/`CMEDIA`/`CCMXPLAY`/`CSDVC` → ERROR). L'unica via voce è **a FILE, turn-based** (stile Shift+F1):
@@ -325,7 +325,7 @@ Le chiamate in **arrivo**: il GSM (se preferito/aperto) auto-risponde via URC RI
 | `gsm_record_window_s` | `8.0` | finestra di registrazione per turno (niente VAD live) |
 | `gsm_answer_wait_s` | `6.0` | attesa risposta dopo `ATD` |
 | `gsm_auto_answer` | `true` | risponde da solo alle chiamate in arrivo |
-| `gsm_tts_file`/`gsm_record_file` | `C:\tts.amr` / `C:\rec.amr` | file sulla flash del modulo |
+| `gsm_tts_file` | `C:\tts.amr` | file TTS sulla flash del modulo (la registrazione CREC va in `C:\REC\<id>.DVI`) |
 | `gsm_record_id` / `gsm_play_volume` | `1` / `80` | id CREC / volume CMEDPLAY |
 
 ### Test rapido

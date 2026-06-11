@@ -108,6 +108,20 @@ class Config:
         "Non usare strumenti di sintesi vocale/TTS.]\n\n"
     )
 
+    # --- Avatar video del copilota (worker MuseTalk) ---
+    # L'avatar mostra una persona (foto/clip in avatar/persone/<nome>/) su una
+    # webcam virtuale e ne sincronizza il labiale con le risposte TTS.
+    # Si attiva dal copilota quando avatar_persona e' impostata.
+    avatar_enabled: bool = False
+    avatar_dir: str = "C:\\Projects\\callAPIcall\\avatar"
+    avatar_persona: str = ""               # nome in avatar/persone/ ("" = disattivo)
+    # Device audio su cui il worker riproduce la voce dell'avatar (None =
+    # default OS; per parlare DENTRO la call: indice del cavo virtuale usato
+    # come microfono dall'app di chiamata).
+    avatar_audio_device: int | None = None
+    # La PRIMA preparazione di un clip (landmark+latenti) richiede minuti.
+    avatar_prepare_timeout_s: float = 600.0
+
     # --- Hermes ---
     # Hermes e' SERVER per le chiamate (vedi skill/SKILL.md per la spec).
     # L'orchestrator chiama: /incoming-call, /outgoing-call, /utterance (SSE),
@@ -134,11 +148,12 @@ class Config:
     acp_response_timeout_s: float = 300.0  # tetto attesa risposta (ricerche lunghe)
     # Istruzione iniettata nel prompt vocale: l'agente deve rispondere SOLO con
     # testo (l'audio lo genera l'orchestratore via Handy/Kokoro), niente tool TTS.
+    # NB: un preamble "pesante" (regole tassative, "solo testo", ecc.) DISTURBA il
+    # tool-calling dell'agente (gli fa emettere le chiamate-tool come testo non
+    # eseguito). Tenerlo MINIMALE: i tool restano funzionanti come da tastiera e la
+    # pulizia del parlato (markdown/markup/marcatori) la fa gia' il sanitizer TTS.
     acp_voice_preamble: str = (
-        "[Contesto: stai parlando a voce con l'utente tramite un sistema esterno "
-        "che converte il tuo TESTO in audio. Rispondi SOLO con testo da leggere "
-        "ad alta voce, in modo breve e naturale. NON usare strumenti di sintesi "
-        "vocale/TTS.]\n\n"
+        "[Conversazione a voce: rispondi in italiano, breve e naturale.]\n\n"
     )
 
     # --- Turn-taking / barge-in (Task #7) ---
@@ -171,7 +186,6 @@ class Config:
     #   "android" = forza il telefono Android (HFP)
     #   "off"     = nessun routing automatico (comportamento legacy)
     call_transport: str = "auto"
-    gsm_enabled: bool = False              # (legacy, superato da call_transport)
     gsm_port: str = "COM6"                 # porta seriale del modem (CH340)
     gsm_baud: int = 115200
     # Conversazione turn-based a file (SIM800C): finestra di registrazione per
@@ -180,8 +194,7 @@ class Config:
     gsm_record_window_s: float = 8.0       # quanto registra l'interlocutore per turno
     gsm_answer_wait_s: float = 6.0         # attesa che l'altro risponda dopo ATD
     gsm_tts_file: str = "C:\\tts.amr"      # path (sulla flash del modulo) del TTS da riprodurre
-    gsm_record_file: str = "C:\\rec.amr"   # path (sulla flash) della registrazione CREC
-    gsm_record_id: int = 1                 # id file per AT+CREC (1-99)
+    gsm_record_id: int = 1                 # id file per AT+CREC (1-99; file in C:\REC\<id>.DVI)
     gsm_play_volume: int = 80              # volume CMEDPLAY (0-100 circa)
     gsm_auto_answer: bool = True           # risponde da solo alle chiamate in arrivo
 

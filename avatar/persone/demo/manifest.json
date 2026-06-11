@@ -1,0 +1,11 @@
+{
+  "name": "demo",
+  "voice": {
+    "engine": "chatterbox",
+    "voice": "sara_clone"
+  },
+  "clips": [
+    "clips/yongen.mp4",
+    "clips/sun.mp4"
+  ]
+}

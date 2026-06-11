@@ -15,11 +15,11 @@ import logging
 import threading
 import uuid
 
-import requests
 from pynput import keyboard
 
 from .audio_hfp import negotiate_sample_rate
 from .config import Config
+from .handy_client import ensure_models_loaded
 from .hermes_client import HermesClient, HermesSession
 from .streaming import StreamingSession
 
@@ -52,17 +52,18 @@ class PushToTalkManager:
     def start(self) -> None:
         """Registra le hotkey globali (non bloccante).
 
-        Tutte le hotkey sono TURN-BASED: durante reasoning + riproduzione il
-        microfono e' MUTO (niente ascolto -> niente interruzioni del task).
-        - F1 / F2: agente COMPLETO.
-        - F3: modello LIMITATO (simulazione telefonate).
+        - F1: agente COMPLETO, half-duplex (casse: mic muto durante
+          reasoning + TTS, niente eco).
+        - F2: agente COMPLETO, full-duplex (cuffie: ascolta sempre,
+          barge-in possibile mentre il TTS parla).
+        - F3: modello LIMITATO (simulazione telefonate), half-duplex.
         """
         hk_f1 = self._to_pynput(self.cfg.push_to_talk_hotkey)
         hk_f2 = self._to_pynput(self.cfg.push_to_talk_hotkey_fullduplex)
         hk_f3 = self._to_pynput(self.cfg.push_to_talk_hotkey_limited)
         hotkeys = {
             hk_f1: lambda: self._toggle(self.brain_full, half_duplex=True),
-            hk_f2: lambda: self._toggle(self.brain_full, half_duplex=True),
+            hk_f2: lambda: self._toggle(self.brain_full, half_duplex=False),
             hk_f3: lambda: self._toggle(self.brain_limited, half_duplex=True),
         }
         # Shift+F4: copilota da conversazione (apre/chiude la finestra).
@@ -74,8 +75,8 @@ class PushToTalkManager:
         except Exception as e:  # noqa: BLE001 - hotkey non valida o backend assente
             log.error("Push-to-talk non avviato: %s", e)
             return
-        log.info("Push-to-talk attivo (turn-based, mic muto durante reasoning/TTS): "
-                 "%s/%s (agente completo), %s (limitato/simulazione)%s",
+        log.info("Push-to-talk attivo: %s (completo, half-duplex/casse), "
+                 "%s (completo, full-duplex/cuffie), %s (limitato/simulazione)%s",
                  self.cfg.push_to_talk_hotkey, self.cfg.push_to_talk_hotkey_fullduplex,
                  self.cfg.push_to_talk_hotkey_limited,
                  f", {self.cfg.push_to_talk_hotkey_copilot} (copilota)" if self.copilot else "")
@@ -111,29 +112,19 @@ class PushToTalkManager:
         # `StreamingSession` apre subito il WebSocket /tts/stream, che fallisce
         # con TimeoutError se Kokoro/Piper non e' in VRAM -> la sessione
         # abortirebbe senza fare nulla.
-        try:
-            resp = requests.post(
-                self.cfg.handy_base_url() + "/models/load",
-                json={"tts": True}, timeout=180,
-            )
-            log.info("Push-to-talk: modelli caricati (%s)", resp.json())
-        except Exception as e:  # noqa: BLE001 - Handy non raggiungibile
-            log.error("Push-to-talk: caricamento modelli fallito: %s", e)
+        if not ensure_models_loaded(self.cfg):
+            log.error("Push-to-talk: caricamento modelli fallito (Handy non pronto?)")
             return
         try:
             rate = negotiate_sample_rate(in_idx, out_idx, self.cfg.sample_rate)
         except Exception as e:  # noqa: BLE001 - device di default non disponibili
             log.error("Push-to-talk: device audio non disponibili: %s", e)
             return
-        # `StreamingSession._brain` chiama `hermes.respond(text)` (1 argomento).
-        # Lo stub espone gia' quella firma; il `HermesClient` reale invece ha
-        # `respond(session_id, text, direction)` e va avvolto in una
-        # `HermesSession` (come fa l'orchestrator per le chiamate). Notifichiamo
-        # Hermes con una "outgoing-call" sintetica cosi' conosce lingua/voce.
         # `StreamingSession._brain` chiama `brain.respond(text)` (1 argomento).
         # L'AcpAgentClient e lo Stub espongono gia' quella firma; il
         # `HermesClient` (phone server limitato) ha invece
-        # `respond(session_id, text, direction)` e va avvolto in `HermesSession`.
+        # `respond(session_id, text, direction)` e va avvolto in `HermesSession`
+        # (con notifica "outgoing-call" sintetica, cosi' conosce lingua/voce).
         hermes_obj = brain
         self._session_end = None
         if isinstance(brain, HermesClient):

@@ -46,6 +46,22 @@ def amr_to_pcm(amr: bytes, out_rate: int = 16000) -> np.ndarray:
     return np.frombuffer(p.stdout, dtype="<f4").copy()
 
 
+def dvi_to_pcm(dvi: bytes, in_rate: int = 8000, out_rate: int = 16000) -> np.ndarray:
+    """Decodifica una registrazione CREC `C:\\REC\\<id>.DVI` in PCM float32 mono.
+
+    Il SIM800C registra in **DVI/IMA ADPCM** 4-bit (8 kHz, headerless, stato
+    continuo) — non AMR. `audioop.adpcm2lin` lo decodifica in PCM 16-bit; poi
+    si ricampiona a `out_rate` (default 16k per lo STT Handy).
+    """
+    import audioop  # deprecato in 3.13+, presente in Python 3.10 dell'orchestratore
+
+    lin16, _ = audioop.adpcm2lin(dvi, 2, None)          # -> PCM s16 @ in_rate
+    if out_rate != in_rate:
+        lin16, _ = audioop.ratecv(lin16, 2, 1, in_rate, out_rate, None)
+    pcm = np.frombuffer(lin16, dtype="<i2").astype("f4") / 32768.0
+    return pcm
+
+
 def ffmpeg_available() -> bool:
     try:
         subprocess.run([FFMPEG, "-version"], capture_output=True, check=True)

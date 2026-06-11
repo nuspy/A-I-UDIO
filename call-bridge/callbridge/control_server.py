@@ -51,11 +51,8 @@ def create_app(config: Config, bridge: CallBridge | None = None) -> Flask:
 
     def _gsm_brain():
         if "b" not in _gsm_brain_cache:
-            if config.acp_enabled:
-                from .acp_client import AcpAgentClient
-                _gsm_brain_cache["b"] = AcpAgentClient(config)
-            else:
-                _gsm_brain_cache["b"] = StubHermes()
+            from .brains import make_full_brain
+            _gsm_brain_cache["b"] = make_full_brain(config, label="gsm")
         return _gsm_brain_cache["b"]
 
     router = None
@@ -217,10 +214,22 @@ def run_server(
     # ...e (se abilitato e non gestito altrove) sulla hotkey push-to-talk per il
     # dialogo diretto utente <-> Hermes. Disabilitato quando la combinazione e'
     # gia' registrata da un altro programma (es. Handy possiede Ctrl+Space).
+    #
+    # Il PTT usa due "cervelli":
+    #   brain_full    (F1/F2) = agente completo via ACP (con tools/skills) se
+    #                 acp_enabled=true, altrimenti HermesClient/stub.
+    #   brain_limited (F3)    = HermesClient (phone server, senza tools).
     if not start_ptt:
         log.info("Push-to-talk gestito esternamente (start_ptt=False)")
     elif config.push_to_talk_enabled:
-        PushToTalkManager(config, bridge.hermes).start()
+        from .brains import make_full_brain, make_limited_brain
+        brain_full = make_full_brain(config, label="ptt")
+        brain_limited = make_limited_brain(config)
+        # Avvia warm-up ACP in background (non blocca il server)
+        if hasattr(brain_full, "warm_up"):
+            import threading
+            threading.Thread(target=brain_full.warm_up, name="acp-warmup", daemon=True).start()
+        PushToTalkManager(config, brain_full, brain_limited).start()
     else:
         log.info("Push-to-talk disabilitato (push_to_talk_enabled=false)")
 

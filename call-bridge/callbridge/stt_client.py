@@ -17,6 +17,9 @@ from websocket import ABNF, WebSocketApp
 
 log = logging.getLogger("callbridge.stt")
 
+# Handy /stt/stream lavora a 16 kHz: chi invia audio ricampiona a questo rate.
+STT_RATE = 16000
+
 
 class HandySttClient:
     """Connessione a Handy `/stt/stream`.

@@ -21,19 +21,19 @@ import logging
 import queue
 import threading
 import time
-import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
 
 from .audio_hfp import resample
+from .brains import respond_stream
 from .config import Config
-from .stt_client import HandySttClient
+from .handy_client import ensure_models_loaded
+from .stt_client import STT_RATE, HandySttClient
+from .util import coalesce_utterances
 
 log = logging.getLogger("callbridge.copilot")
-
-STT_RATE = 16000
 
 
 @dataclass
@@ -44,37 +44,30 @@ class CopilotEntry:
     done: bool = False
 
 
-def _copilot_respond(brain, text: str, cfg: Config, n: int) -> Iterator[str]:
+def _copilot_respond(brain, text: str, cfg: Config, n: int) -> Iterator[str | dict]:
     """Interroga il cervello col preambolo COPILOTA (n = numero di risposte)."""
-    from .acp_client import AcpAgentClient
-    from .hermes_client import HermesClient, HermesSession
     try:
         pre = cfg.copilot_preamble.format(n=n)
     except Exception:  # noqa: BLE001 - preambolo senza placeholder
         pre = cfg.copilot_preamble
-    if isinstance(brain, AcpAgentClient):
-        yield from brain.respond(text, preamble=pre)
-    elif isinstance(brain, HermesClient):
-        sid = f"copilot-{uuid.uuid4().hex[:12]}"
-        brain.notify_outgoing(sid, "(copilot)", cfg.default_voice, cfg.copilot_lang)
-        session = HermesSession(brain, sid, "OUTGOING")
-        try:
-            yield from session.respond(pre + text)
-        finally:
-            session.end()
-    else:  # StubHermes
-        yield from brain.respond(pre + text)
+    yield from respond_stream(brain, text, cfg, preamble=pre,
+                              session_tag="copilot", lang=cfg.copilot_lang)
 
 
 class CopilotSession:
     """Pipeline di lavoro: loopback -> STT -> cervello -> coda UI (no Tk qui)."""
 
     def __init__(self, cfg: Config, brain, ui_post: Callable[[Callable[[], None]], None],
-                 window: "CopilotWindow") -> None:
+                 window: "CopilotWindow", avatar=None) -> None:
         self.cfg = cfg
         self.brain = brain
         self.ui_post = ui_post
         self.window = window
+        # AvatarClient (o None): se attivo, "rispondi con audio" passa dal
+        # worker video (labiale sincronizzato sulla webcam virtuale) invece
+        # che dalle casse, con la voce collegata alla persona nel manifest.
+        self.avatar = avatar
+        self._avatar_voice: dict = {}
         self._stop = threading.Event()
         self._stt: HandySttClient | None = None
         self._threads: list[threading.Thread] = []
@@ -100,6 +93,20 @@ class CopilotSession:
         ]
         for t in self._threads:
             t.start()
+        # Avatar video: avvio in background (la prima preparazione di un clip
+        # puo' richiedere minuti; nel frattempo il copilota testo funziona).
+        if self.avatar is not None and self.cfg.avatar_persona:
+            persona = self.cfg.avatar_persona
+            self._avatar_voice = self.avatar.voice_for(persona)
+
+            def _warm() -> None:
+                if self.avatar.start(persona):
+                    self.ui_post(lambda: self.window.add_note(
+                        f"Avatar '{persona}' attivo sulla webcam virtuale"))
+                else:
+                    self.ui_post(lambda: self.window.add_note(
+                        f"Avatar '{persona}' non disponibile (vedi log)"))
+            threading.Thread(target=_warm, name="avatar-warmup", daemon=True).start()
         log.info("Copilota: sessione avviata (loopback -> STT -> cervello)")
 
     def stop(self) -> None:
@@ -110,6 +117,8 @@ class CopilotSession:
             self._stt.close()
         if self._tts is not None:
             self._tts.close()
+        if self.avatar is not None:
+            self.avatar.stop()
         log.info("Copilota: sessione terminata")
 
     # --- rispondi con audio (TTS della risposta scelta) -------------------
@@ -133,31 +142,50 @@ class CopilotSession:
         with self._tts_lock:
             try:
                 if self._tts is None:
-                    import requests
-                    try:
-                        requests.post(self.cfg.handy_base_url() + "/models/load",
-                                      json={"tts": True}, timeout=180)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    ensure_models_loaded(self.cfg)
                     self._tts = HandyTtsClient(self.cfg.handy_tts_url())
                     self._tts.start()
-                    self._tts.configure(voice=self.cfg.default_voice, lang=self.cfg.copilot_lang)
+                    # Con l'avatar attivo la voce e' quella collegata alla
+                    # persona (manifest); altrimenti la voce di default.
+                    voice = (self._avatar_voice.get("voice")
+                             or self.cfg.default_voice)
+                    self._tts.configure(voice=voice, lang=self.cfg.copilot_lang)
                 self._tts.send_text(text)
                 self._tts.flush()
-                # raccogli i segmenti fino a ~quiet di silenzio, poi riproduci
+                # raccogli i segmenti fino a ~quiet di silenzio
                 chunks, rate, last = [], 24000, time.monotonic()
-                while time.monotonic() - last < 4.0:
+                grace = 30.0   # la prima sintesi puo' essere lenta
+                while time.monotonic() - last < grace:
                     try:
                         seg = self._tts.audio.get(timeout=0.3)
                     except _q.Empty:
-                        if chunks:
+                        if chunks and time.monotonic() - last > 4.0:
                             break
                         continue
                     chunks.append(seg.samples)
                     rate = seg.sample_rate
                     last = time.monotonic()
-                if chunks:
-                    pcm = np.concatenate(chunks)
+                    grace = 6.0
+                if not chunks:
+                    return
+                pcm = np.concatenate(chunks)
+                if self.avatar is not None and self.cfg.avatar_persona:
+                    # Avatar video: salva il wav e lascia al worker la
+                    # riproduzione sincronizzata (video labiale + audio).
+                    import tempfile
+                    import wave
+                    fd, wav_path = tempfile.mkstemp(suffix=".wav",
+                                                    prefix="avatar_say_")
+                    import os as _os
+                    _os.close(fd)
+                    with wave.open(wav_path, "wb") as w:
+                        w.setnchannels(1)
+                        w.setsampwidth(2)
+                        w.setframerate(rate)
+                        w.writeframes((np.clip(pcm, -1, 1) * 32767)
+                                      .astype("<i2").tobytes())
+                    self.avatar.speak_wav(wav_path)
+                else:
                     sd.play(pcm, rate, device=self.cfg.copilot_tts_output_device)
                     sd.wait()
             except Exception as e:  # noqa: BLE001 - TTS/audio non disponibili
@@ -166,6 +194,19 @@ class CopilotSession:
     # --- cattura loopback -------------------------------------------------
 
     def _capture(self) -> None:
+        # soundcard usa COM (WASAPI) e lo inizializza SOLO nel thread che lo
+        # importa per primo. Dalla seconda attivazione (thread nuovo, modulo
+        # gia' in sys.modules) ogni chiamata fallirebbe con 0x800401f0
+        # "CoInitialize has not been called": in quel caso COM va inizializzato
+        # a mano QUI. Mai pre-inizializzarlo prima del primo import: l'init
+        # interno di soundcard riceverebbe S_FALSE e andrebbe in errore.
+        import sys as _sys
+        if "soundcard" in _sys.modules:
+            try:
+                import ctypes
+                ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+            except Exception:  # noqa: BLE001 - non Windows
+                pass
         try:
             import soundcard as sc
         except ImportError:
@@ -197,25 +238,14 @@ class CopilotSession:
 
     # --- STT -> cervello --------------------------------------------------
 
-    def _coalesce(self, first: str) -> str:
-        text = first
-        pause = self.cfg.ptt_turn_pause_s
-        while not self._stop.is_set():
-            try:
-                more = self._stt.utterances.get(timeout=pause)
-                if more:
-                    text = f"{text} {more}".strip()
-            except queue.Empty:
-                break
-        return text
-
     def _brain_loop(self) -> None:
         while not self._stop.is_set():
             try:
                 first = self._stt.utterances.get(timeout=0.4)
             except queue.Empty:
                 continue
-            text = self._coalesce(first)
+            text = coalesce_utterances(self._stt.utterances, first,
+                                       self.cfg.ptt_turn_pause_s, stop=self._stop)
             if not text:
                 continue
             self._seq += 1
@@ -225,7 +255,7 @@ class CopilotSession:
                 for chunk in _copilot_respond(self.brain, text, self.cfg, self.num_responses):
                     if self._stop.is_set():
                         break
-                    if chunk:
+                    if chunk and isinstance(chunk, str):
                         entry.body += chunk
                         self.ui_post(lambda e=entry: self.window.update_entry(e))
             except Exception as e:  # noqa: BLE001 - errore lato cervello
@@ -504,7 +534,12 @@ class CopilotController:
                 self._deactivate()
 
     def _activate(self) -> None:
-        session = CopilotSession(self.cfg, self.brain, self.overlay.post, None)
+        avatar = None
+        if self.cfg.avatar_enabled and self.cfg.avatar_persona:
+            from .avatar_client import AvatarClient
+            avatar = AvatarClient(self.cfg)
+        session = CopilotSession(self.cfg, self.brain, self.overlay.post, None,
+                                 avatar=avatar)
         window = CopilotWindow(self.cfg, on_speak=session.speak,
                                on_num_change=session.set_num_responses)
         session.window = window

@@ -85,13 +85,44 @@ class GsmModem:
 
     # --- ciclo di vita ----------------------------------------------------
 
+    # baud rapido per i trasferimenti file (FSWRITE/FSREAD); 0 = non alzare
+    fast_baud: int = 460800
+
     def open(self) -> None:
-        self._ser = serial.Serial(self.port, self.baud, timeout=0.15)
+        self._start_reader(self.baud)
+        # Il modulo potrebbe gia' essere a fast_baud (sessione precedente senza
+        # power-cycle): se non risponde al baud iniziale, riprova a fast_baud.
+        if self.fast_baud and not self._cmd("AT").ok:
+            self._start_reader(self.fast_baud)
+        self.init()
+        self._raise_baud()
+        log.info("GSM modem aperto su %s @ %d", self.port, self._ser.baudrate)
+
+    def _start_reader(self, baud: int) -> None:
+        """(Ri)apre la seriale al baud dato e fa ripartire il thread reader."""
+        self._running = False
+        if self._reader is not None:
+            self._reader.join(timeout=1.0)
+        if self._ser is not None:
+            try:
+                self._ser.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._ser = serial.Serial(self.port, baud, timeout=0.15)
         self._running = True
         self._reader = threading.Thread(target=self._read_loop, name="gsm-reader", daemon=True)
         self._reader.start()
-        self.init()
-        log.info("GSM modem aperto su %s @ %d", self.port, self.baud)
+
+    def _raise_baud(self) -> None:
+        """Alza il baud UART CH340<->SIM800C per accelerare i file (~4x)."""
+        if not self.fast_baud or self._ser.baudrate >= self.fast_baud:
+            return
+        if not self._cmd(f"AT+IPR={self.fast_baud}").ok:
+            return
+        self._start_reader(self.fast_baud)
+        if not self._cmd("AT").ok:                 # fallback se instabile
+            self._start_reader(self.baud)
+            self._cmd(f"AT+IPR={self.baud}")
 
     def init(self) -> None:
         """Configurazione iniziale del modem."""
@@ -304,29 +335,42 @@ class GsmModem:
             finally:
                 self._resume_reader()
 
-    def fs_read(self, filename: str, timeout: float = 30.0) -> bytes | None:
-        """Scarica un file dalla flash del modulo (es. registrazione CREC)."""
+    def fs_read(self, filename: str, timeout: float = 30.0,
+                chunk: int = 4096) -> bytes | None:
+        """Scarica un file dalla flash del modulo (es. registrazione CREC).
+
+        Il SIM800 limita la dimensione per singola FSREAD: chiedere tutto il
+        file in un colpo da `+CME ERROR`. Si legge quindi a blocchi (`chunk`
+        byte) avanzando il `location`.
+        """
         assert self._ser is not None
         size = self.fs_size(filename)
         if not size:
             return None
+        out = b""
         with self._lock:
             self._pause_reader()
             try:
-                self._ser.reset_input_buffer()
-                self._ser.write(f"AT+FSREAD={filename},1,{size},0\r".encode())
-                deadline = time.time() + timeout
-                buf = b""
-                # Formato (echo off): "\r\n<DATA(size)>\r\nOK\r\n"
-                while time.time() < deadline and len(buf) < size + 32:
-                    chunk = self._ser.read(size + 32 - len(buf))
-                    if chunk:
-                        buf += chunk
-                    elif b"OK" in buf:
+                while len(out) < size:
+                    want = min(chunk, size - len(out))
+                    self._ser.reset_input_buffer()
+                    self._ser.write(
+                        f"AT+FSREAD={filename},1,{want},{len(out)}\r".encode())
+                    deadline = time.time() + timeout
+                    buf = b""
+                    # Formato (echo off): "\r\n<DATA(want)>\r\nOK\r\n"
+                    while time.time() < deadline and b"\r\nOK\r\n" not in buf[want:]:
+                        c = self._ser.read(want + 16 - len(buf))
+                        if c:
+                            buf += c
+                        elif b"OK" in buf:
+                            break
+                    start = 2 if buf[:2] == b"\r\n" else 0
+                    data = buf[start:start + want]
+                    if not data:
                         break
-                # estrai i `size` byte di dati (tra l'header iniziale e "\r\nOK")
-                start = 2 if buf[:2] == b"\r\n" else 0
-                return buf[start:start + size]
+                    out += data
+                return out or None
             finally:
                 self._resume_reader()
 
@@ -343,9 +387,21 @@ class GsmModem:
     def stop_media(self) -> bool:
         return self._cmd("AT+CMEDPLAY=0").ok
 
-    def record_start(self, file_id: int = 1, mode: int = 1) -> bool:
-        """Avvia la registrazione della chiamata su file (id 1-99)."""
-        return self._cmd(f"AT+CREC={mode},{file_id}").ok
+    @staticmethod
+    def record_path(file_id: int = 1) -> str:
+        r"""Percorso del file prodotto da CREC: C:\REC\<id>.DVI (DVI/IMA ADPCM)."""
+        return f"C:\\REC\\{file_id}.DVI"
+
+    def record_start(self, file_id: int = 1, channel: int = 2) -> bool:
+        """Avvia la registrazione della chiamata su file (id 1-99).
+
+        Sintassi SIM800: `AT+CREC=<mode>,<index>,<channel>` (3 parametri:
+        con 2 da `+CME ERROR: Param count not enough`). `channel`: 1=locale,
+        2=remoto (voce dell'interlocutore), 3=entrambi. Il file viene scritto
+        in C:\\REC\\<id>.DVI; se esiste gia' CREC fallisce, quindi lo si elimina.
+        """
+        self._cmd(f"AT+FSDEL={self.record_path(file_id)}")
+        return self._cmd(f"AT+CREC=1,{file_id},{channel}").ok
 
     def record_stop(self) -> bool:
         return self._cmd("AT+CREC=2").ok

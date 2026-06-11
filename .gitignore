@@ -45,3 +45,19 @@ Thumbs.db
 *.pem
 *.key
 .env
+
+# --- Diagnostica usa-e-getta (script di probe + campioni audio) ---
+call-bridge/diag/
+
+# --- Avatar video: si tracciano worker e persone, NON repo/venv/pesi (GB) ---
+avatar/MuseTalk/
+avatar/musetalk-venv/
+avatar/cache/
+avatar/__pycache__/
+
+# --- Driver di terze parti scaricati (SimTech ecc.) ---
+drivers/
+
+# --- Pagine web salvate per consultazione ---
+*Manuals+*.html
+*Manuals+*_files/

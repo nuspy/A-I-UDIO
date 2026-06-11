@@ -21,7 +21,7 @@ import time
 import numpy as np
 
 from .config import Config
-from .gsm_audio import amr_to_pcm, pcm_to_amr
+from .gsm_audio import dvi_to_pcm, pcm_to_amr
 from .gsm_modem import GsmModem
 from .stt_client import HandySttClient
 from .tts_client import HandyTtsClient
@@ -87,9 +87,10 @@ class GsmCallSession:
             log.info("GSM: conversazione terminata")
 
     def _think(self, text: str) -> str:
-        """Interroga il cervello (Hermes) e raccoglie la risposta testuale."""
+        """Interroga il cervello (qualsiasi tipo) e raccoglie la risposta testuale."""
+        from .brains import respond_stream
         try:
-            chunks = self.brain.respond(text)
+            chunks = respond_stream(self.brain, text, self.cfg, session_tag="gsm")
             return "".join(c for c in chunks if isinstance(c, str)).strip()
         except Exception as e:  # noqa: BLE001
             log.error("GSM: brain.respond errore: %s", e)
@@ -145,19 +146,22 @@ class GsmCallSession:
     # --- AI ascolta (CREC -> AMR -> STT) ---------------------------------
 
     def _listen(self, window_s: float) -> str:
-        if not self.modem.record_start(file_id=self.cfg.gsm_record_id):
+        fid = self.cfg.gsm_record_id
+        # canale 2 = voce dell'interlocutore (downlink)
+        if not self.modem.record_start(file_id=fid, channel=2):
             log.error("GSM: CREC start fallito")
             return ""
         self._sleep_interruptible(window_s)
         self.modem.record_stop()
-        amr = self.modem.fs_read(self.cfg.gsm_record_file)
-        if not amr:
-            log.warning("GSM: nessuna registrazione letta (%s)", self.cfg.gsm_record_file)
+        path = self.modem.record_path(fid)
+        dvi = self.modem.fs_read(path)
+        if not dvi:
+            log.warning("GSM: nessuna registrazione letta (%s)", path)
             return ""
         try:
-            pcm = amr_to_pcm(amr, 16000)
+            pcm = dvi_to_pcm(dvi, in_rate=8000, out_rate=16000)
         except Exception as e:  # noqa: BLE001
-            log.error("GSM: decodifica AMR fallita: %s", e)
+            log.error("GSM: decodifica DVI/ADPCM fallita: %s", e)
             return ""
         return self._stt(pcm)
 

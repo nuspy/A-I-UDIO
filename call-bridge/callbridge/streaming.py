@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 import time
 
@@ -32,13 +33,12 @@ import numpy as np
 
 from .audio_hfp import HfpAudioIO, resample
 from .config import Config
-from .stt_client import HandySttClient
+from .stt_client import STT_RATE, HandySttClient
+from .text_sanitize import TtsTextFilter
 from .tts_client import HandyTtsClient
+from .util import coalesce_utterances, drain_queue
 
 log = logging.getLogger("callbridge.streaming")
-
-# Handy /stt/stream lavora a 16 kHz: l'audio in ingresso viene ricampionato.
-STT_RATE = 16000
 
 
 def _rms(samples: np.ndarray) -> float:
@@ -93,7 +93,37 @@ class StreamingSession:
         # il mic ascolta ma il brain ignora i primi enunciati.
         self._listening = threading.Event()
         self._listening.set()  # inizialmente attivo
+        # Testo dell'ultima risposta pronunciata: serve alla guardia anti-eco
+        # (se un enunciato coincide con quanto appena detto = TTS rientrato dal
+        # microfono, non e' l'utente).
+        self._last_response = ""
+        # _cooldown: subito DOPO il TTS il mic resta muto un attimo (coda audio),
+        # ma NON e' piu' "elaborazione": l'overlay deve mostrare "ascolto".
+        self._cooldown = threading.Event()
         self._threads: list[threading.Thread] = []
+
+    @staticmethod
+    def _words(s: str) -> list[str]:
+        return re.findall(r"\w+", s.lower())
+
+    def _looks_like_echo(self, utterance: str) -> bool:
+        """True se l'enunciato e' l'eco del TTS appena riprodotto.
+
+        Criterio PRUDENTE (per non scartare frasi vere dell'utente che per caso
+        condividono vocabolario): l'enunciato e' eco se e' contenuto quasi
+        verbatim nell'ultima risposta (sottostringa di parole), oppure se e'
+        lungo e ricalca quasi tutte le parole nell'ordine.
+        """
+        uw = self._words(utterance)
+        if len(uw) < 3 or not self._last_response:
+            return False
+        u = " ".join(uw)
+        r = " ".join(self._words(self._last_response))
+        if u in r:                      # eco verbatim (anche parziale)
+            return True
+        last = set(self._words(self._last_response))
+        overlap = sum(1 for w in uw if w in last) / len(uw)
+        return overlap >= 0.85 and len(uw) >= 6
 
     def run(self) -> None:
         """Esegue la sessione fino a `stop()` (bloccante)."""
@@ -165,11 +195,9 @@ class StreamingSession:
                 log.warning("downlink: lettura fallita: %s", e)
                 break
             if self.half_duplex:
-                # Half-duplex: mentre _processing è attivo il mic è completamente muto.
-                # Dopo che _processing si clears, il mic riprende ma _listening può
-                # essere ancora False (fase warmup: l'audio va allo STT per calibrazione
-                # ma il brain ignora gli enunciati).
-                if self._processing.is_set():
+                # Half-duplex: mic muto mentre si elabora (_processing) e nella
+                # breve coda post-TTS (_cooldown), per non ricatturare l'audio.
+                if self._processing.is_set() or self._cooldown.is_set():
                     continue
             elif gate and self._tts_active.is_set() and _rms(chunk) < threshold:
                 # Full-duplex: filtra solo l'eco sotto soglia (barge-in attivo).
@@ -197,12 +225,15 @@ class StreamingSession:
             # brevi in piu' enunciati: li uniamo in un solo turno aspettando una
             # pausa di silenzio credibile, cosi' si fa UNA sola richiesta a Hermes.
             if self.half_duplex:
-                while True:
-                    try:
-                        more = stt.utterances.get(timeout=self.cfg.ptt_turn_pause_s)
-                        utterance = f"{utterance} {more}".strip()
-                    except queue.Empty:
-                        break
+                utterance = coalesce_utterances(
+                    stt.utterances, utterance, self.cfg.ptt_turn_pause_s,
+                    stop=self._stop)
+                # Guardia anti-eco: se l'enunciato coincide in gran parte con
+                # quanto APPENA detto, e' il TTS rientrato dal microfono -> non
+                # e' l'utente: scartalo e RESTA in ascolto (niente turno nuovo).
+                if self._looks_like_echo(utterance):
+                    log.info("Scartato come eco del TTS: %r", utterance)
+                    continue
                 # Turno chiuso: da ora si SMETTE di ascoltare (mic muto) fino a
                 # fine riproduzione della risposta + warmup post-TTS.
                 self._processing.set()
@@ -218,7 +249,16 @@ class StreamingSession:
 
             try:
                 interrupted = False
-                # Hermes emette il testo a pezzi: lo si inoltra subito al TTS.
+                text_filter = TtsTextFilter()
+                spoken_parts: list[str] = []
+                raw_parts: list[str] = []
+                # La risposta viene ACCUMULATA per intero (ripulita per frasi
+                # dal filtro) e inviata al TTS in UN colpo solo a fine
+                # generazione: un solo flusso audio continuo. Inviarla frase
+                # per frase durante la generazione lasciava pause (il tempo di
+                # generazione della frase successiva) che facevano scattare il
+                # fine-riproduzione e riaprivano il microfono a meta' risposta
+                # -> risposta "spezzata" e turni misti.
                 for text_chunk in self.hermes.respond(utterance):
                     if self._stop.is_set():
                         interrupted = True
@@ -243,62 +283,55 @@ class StreamingSession:
                             self.lang = new_lang
                             tts.configure(voice=new_voice, lang=new_lang)
                         continue
-                    tts.send_text(text_chunk)
+                    raw_parts.append(text_chunk)
+                    spoken_parts.extend(text_filter.feed(text_chunk))
+                full = ""
                 if not interrupted:
-                    tts.flush()
+                    spoken_parts.extend(text_filter.flush())
+                    full = " ".join(p.strip() for p in spoken_parts if p.strip())
+                    if full:
+                        log.info("TTS <- %r", full)
+                        tts.send_text(full)
+                        tts.flush()
+                        self._last_response = full
+                if not spoken_parts:
+                    # Nessun parlato: l'agente ha prodotto solo una chiamata-tool
+                    # (in TESTO, non eseguita dall'ACP) oppure proprio nulla.
+                    raw = "".join(raw_parts)
+                    if raw.strip():
+                        log.warning("Solo tool-call in testo (ACP non l'ha eseguita "
+                                    "-> nessuna risposta): %r", raw[:400])
+                    else:
+                        log.warning("Agente: risposta VUOTA (nessun testo).")
                 # Half-duplex: attendi che TUTTO l'audio della risposta sia stato
-                # riprodotto prima di riprendere l'ascolto.
-                if self.half_duplex and not interrupted:
+                # riprodotto prima di riprendere l'ascolto. Solo se c'e' davvero
+                # audio in arrivo (altrimenti niente attesa a vuoto di 12s).
+                if self.half_duplex and full:
                     self._wait_tts_finished(tts)
             except Exception as e:  # noqa: BLE001 - errore lato Hermes
                 log.error("Hermes ha fallito sull'enunciato: %s", e)
             finally:
                 if self.half_duplex:
-                    # === FASE 1: Attendi che il TTS finisca realmente ===
-                    # _wait_tts_finished ritorna quando la coda e' vuota da 0.6s,
-                    # ma il buffer audio del device potrebbe ancora star suonando.
-                    # _processing resta set → mic completamente muto.
-                    
-                    # === FASE 2: Pausa post-TTS ===
-                    # Aspetta che l'eco del TTS si spenga fisicamente dalle casse.
-                    # Il mic resta muto durante questa fase.
-                    post_tts_pause = self.cfg.ptt_post_tts_pause_s
-                    if post_tts_pause > 0:
-                        log.debug("Post-TTS mute window: %.1fs", post_tts_pause)
-                        time.sleep(post_tts_pause)
-                    
-                    # Scarta enunciati accumulati (non dovrebbe essercene nessuno
-                    # perche' il mic era muto, ma per sicurezza).
-                    try:
-                        while True:
-                            stt.utterances.get_nowait()
-                    except queue.Empty:
-                        pass
-                    
-                    # === FASE 3: Warmup di ascolto ===
-                    # Sblocca il mic (audio va allo STT per calibrazione rumore)
-                    # ma il brain continua a scartare enunciati per un periodo.
-                    # Questo dà tempo allo STT di calibrarsi sul rumore di fondo
-                    # reale e all'eco residua di spegnersi completamente.
+                    # Risposta finita: NON e' piu' "elaborazione". Si entra in una
+                    # breve fase di COOLDOWN: il mic resta muto (coda audio del TTS
+                    # + eco fisica dalle casse), ma l'overlay mostra "ascolto", non
+                    # "elaborazione" (era questo il falso "torna a elaborare" di 1-2s).
                     self._processing.clear()
-                    warmup = self.cfg.ptt_listen_warmup_s
-                    if warmup > 0:
-                        log.debug("Listen warmup: %.1fs (mic ON, brain ignores)", warmup)
-                        time.sleep(warmup)
-                        # Scarta tutti gli enunciati generati durante il warmup
-                        try:
-                            while True:
-                                stt.utterances.get_nowait()
-                        except queue.Empty:
-                            pass
-                    
-                    # === FASE 4: Ascolto attivo ===
-                    # Ora il brain accetta enunciati dallo STT.
+                    self._cooldown.set()
+                    cooldown = self.cfg.ptt_post_tts_pause_s + self.cfg.ptt_listen_warmup_s
+                    if cooldown > 0:
+                        log.debug("Cooldown post-TTS (mic muto, overlay=ascolto): %.1fs",
+                                  cooldown)
+                        time.sleep(cooldown)
+                    # Scarta tutto cio' che fosse colato nello STT (eco/coda).
+                    drain_queue(stt.utterances)
+                    # Ascolto attivo.
+                    self._cooldown.clear()
                     self._listening.set()
                     log.debug("Ascolto attivo")
 
     def _wait_tts_finished(self, tts: HandyTtsClient,
-                           start_timeout: float = 12.0, quiet: float = 1.0) -> None:
+                           start_timeout: float = 12.0, quiet: float = 1.5) -> None:
         """Attende l'avvio e poi il completamento della riproduzione TTS.
 
         Aspetta fino a `start_timeout` che arrivi il primo audio (Hermes puo'
@@ -352,12 +385,6 @@ class StreamingSession:
     def _interrupt_tts(self, tts: HandyTtsClient) -> None:
         """Aborta la riproduzione TTS in corso e svuota la coda dei segmenti."""
         self._barge_in.set()
-        drained = 0
-        try:
-            while True:
-                tts.audio.get_nowait()
-                drained += 1
-        except queue.Empty:
-            pass
+        drained = drain_queue(tts.audio)
         if drained:
             log.debug("Barge-in: scartati %d segmenti audio in coda", drained)

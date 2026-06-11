@@ -21,6 +21,29 @@ class HandyError(RuntimeError):
     """Errore di comunicazione col canale di controllo di Handy."""
 
 
+def ensure_models_loaded(
+    config: Config,
+    stt_model: str | None = None,
+    tts: bool = True,
+    timeout: float = 180.0,
+) -> bool:
+    """Best-effort: chiede a Handy di caricare (o tenere caldi) i modelli.
+
+    Ritorna False se Handy non risponde o rifiuta; sta al chiamante decidere
+    se e' fatale (avvio sessione PTT) o ignorabile (keep-alive periodico).
+    """
+    try:
+        resp = requests.post(
+            f"{config.handy_base_url()}/models/load",
+            json={"stt_model": stt_model, "tts": tts},
+            timeout=timeout,
+        )
+        return resp.ok
+    except requests.RequestException as e:
+        log.debug("ensure_models_loaded: %s", e)
+        return False
+
+
 class HandyControlClient:
     """Client HTTP per gli endpoint `/models/*` di Handy."""
 
