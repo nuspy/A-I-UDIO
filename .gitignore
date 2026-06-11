@@ -61,3 +61,5 @@ drivers/
 # --- Pagine web salvate per consultazione ---
 *Manuals+*.html
 *Manuals+*_files/
+
+/avatar/persone/
