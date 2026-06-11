@@ -213,12 +213,16 @@ export const StudioSection: React.FC = () => {
       <div className="rounded-lg border border-mid-gray/20 p-4 text-sm text-text/60 flex items-start gap-2">
         <Play width={14} height={14} className="mt-0.5 shrink-0 text-logo-primary" />
         <p>
-          Per usare l'avatar in una videocall: avvia l'avatar con l'identità
-          scelta e in Meet/Zoom/Teams seleziona <b>"OBS Virtual Camera"</b>{" "}
-          come webcam. Tutto qui: il worker pubblica i frame direttamente
-          sulla camera virtuale (OBS non deve essere aperto). Per verificare
-          il video senza una call, apri l'app Fotocamera di Windows e scegli
-          la stessa camera.
+          Come funziona: scegli l'identità, scrivi il testo e premi{" "}
+          <b>"Parla con video"</b> — l'avatar si avvia da solo e il video
+          compare nell'anteprima qui sotto (la <b>prima volta</b> per ogni
+          clip c'è una preparazione che può durare minuti: estrazione frame,
+          landmark del volto, latenti; poi resta in cache ed è questione di
+          secondi). In una videocall basta selezionare{" "}
+          <b>"OBS Virtual Camera"</b> come webcam in Meet/Zoom/Teams: il
+          worker pubblica i frame direttamente sulla camera virtuale, OBS non
+          serve. Per il copilota con avatar: Impostazioni → avatar_enabled +
+          avatar_persona, poi attiva il copilota.
         </p>
       </div>
     </div>
