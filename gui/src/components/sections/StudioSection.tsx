@@ -1,8 +1,202 @@
-import React from "react";
+import React, { useCallback, useEffect, useState } from "react";
+import { Clapperboard, Play, Square, Video } from "lucide-react";
+import { AudioPlayer } from "../ui/AudioPlayer";
+import { Button } from "../ui/Button";
+import { Select } from "../ui/Select";
+import { Textarea } from "../ui/Textarea";
+import { useStatusStore } from "@/stores/statusStore";
+import {
+  type Persona,
+  avatarSpeak,
+  avatarStart,
+  avatarStop,
+  getAvatarState,
+  getPersonas,
+} from "@/lib/api/bridgeApi";
+import { ttsTest, wavUrlFromBase64 } from "@/lib/api/handyApi";
 
-export const StudioSection: React.FC = () => (
-  <div className="max-w-3xl w-full mx-auto">
-    <h1 className="text-xl font-semibold mb-2">Studio</h1>
-    <p className="text-sm text-text/60">Sezione in costruzione.</p>
-  </div>
-);
+/**
+ * Studio TTS+video: componi un testo, scegli l'identità e falla parlare
+ * sull'avatar (lipsync nella finestra del worker / webcam virtuale), oppure
+ * ascolta solo l'audio della voce senza avviare il video.
+ */
+export const StudioSection: React.FC = () => {
+  const bridgeReachable = useStatusStore((s) => s.bridgeReachable);
+  const [personas, setPersonas] = useState<Persona[]>([]);
+  const [selected, setSelected] = useState("");
+  const [text, setText] = useState(
+    "Ciao! Sono l'avatar del Control Center: questo è un test di sintesi con video.",
+  );
+  const [avatar, setAvatar] = useState<{ running: boolean; persona: string | null }>({
+    running: false,
+    persona: null,
+  });
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [lastSpeak, setLastSpeak] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    if (!bridgeReachable) return;
+    try {
+      const [p, a] = await Promise.all([getPersonas(), getAvatarState()]);
+      setPersonas(p.personas);
+      setAvatar(a);
+      if (!selected && a.persona) setSelected(a.persona);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [bridgeReachable, selected]);
+
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, 4000);
+    return () => clearInterval(t);
+  }, [refresh]);
+
+  const persona = personas.find((p) => p.name === selected);
+  const avatarReady = avatar.running && avatar.persona === selected;
+
+  const run = async (label: string, fn: () => Promise<unknown>) => {
+    setBusy(label);
+    setError(null);
+    try {
+      await fn();
+      await refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const speak = () =>
+    run("speak", async () => {
+      const res = await avatarSpeak(text);
+      setLastSpeak(
+        `Parlato con voce ${res.voice ?? "?"} (${Math.round((res.duration_ms ?? 0) / 100) / 10}s).`,
+      );
+    });
+
+  return (
+    <div className="max-w-3xl w-full mx-auto space-y-6">
+      <div>
+        <h1 className="text-xl font-semibold mb-2">Studio TTS + video</h1>
+        <p className="text-sm text-text/60">
+          Prova le identità: scrivi un testo e falle parlare con il loro
+          video (lipsync MuseTalk). Il video appare nella finestra dell'avatar
+          / webcam virtuale (OBS), non in questa app.
+        </p>
+      </div>
+
+      {!bridgeReachable && (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-400">
+          Control server non raggiungibile.
+        </div>
+      )}
+
+      <div className="rounded-lg border border-mid-gray/20 p-4 space-y-3">
+        <div className="flex items-center gap-2">
+          <Select
+            className="w-64"
+            value={selected}
+            onChange={setSelected}
+            placeholder="Scegli identità..."
+            options={personas.map((p) => ({
+              value: p.name,
+              label: `${p.name}${p.voice?.voice ? ` — ${p.voice.voice}` : ""}`,
+            }))}
+            disabled={busy !== null}
+          />
+          {avatarReady ? (
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => run("stop", avatarStop)}
+              disabled={busy !== null}
+            >
+              <span className="flex items-center gap-1">
+                <Square width={12} height={12} fill="currentColor" />
+                Ferma avatar
+              </span>
+            </Button>
+          ) : (
+            <Button
+              variant="primary-soft"
+              size="sm"
+              onClick={() => run("start", () => avatarStart(selected))}
+              disabled={busy !== null || !selected || (persona?.clip_count ?? 0) === 0}
+            >
+              <span className="flex items-center gap-1">
+                <Video width={12} height={12} />
+                {busy === "start"
+                  ? "Preparazione clip (anche minuti)..."
+                  : "Avvia avatar"}
+              </span>
+            </Button>
+          )}
+          {avatar.running && (
+            <span className="text-xs text-green-400 ms-auto">
+              avatar attivo: {avatar.persona}
+            </span>
+          )}
+        </div>
+
+        <Textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          rows={4}
+          placeholder="Testo da far pronunciare..."
+        />
+
+        <div className="flex items-center gap-3">
+          <Button
+            onClick={speak}
+            disabled={busy !== null || !avatarReady || !text.trim()}
+            title={
+              avatarReady
+                ? undefined
+                : "Avvia prima l'avatar con l'identità scelta"
+            }
+          >
+            <span className="flex items-center gap-1.5">
+              <Clapperboard width={14} height={14} />
+              {busy === "speak" ? "Sintesi in corso..." : "Parla con video"}
+            </span>
+          </Button>
+
+          {/* Solo audio: sintesi diretta con la voce dell'identità, senza worker */}
+          <div className="flex items-center gap-2 flex-1">
+            <span className="text-xs text-text/50">solo audio:</span>
+            <AudioPlayer
+              className="flex-1"
+              onLoadRequest={async () => {
+                if (!text.trim()) return null;
+                try {
+                  const res = await ttsTest(text, {
+                    voice: persona?.voice?.voice,
+                  });
+                  return wavUrlFromBase64(res.audio_b64);
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : String(e));
+                  return null;
+                }
+              }}
+            />
+          </div>
+        </div>
+
+        {lastSpeak && <p className="text-xs text-green-400">{lastSpeak}</p>}
+        {error && <p className="text-sm text-red-400">{error}</p>}
+      </div>
+
+      <div className="rounded-lg border border-mid-gray/20 p-4 text-sm text-text/60 flex items-start gap-2">
+        <Play width={14} height={14} className="mt-0.5 shrink-0 text-logo-primary" />
+        <p>
+          Per usare l'avatar in una videocall: avvia OBS, aggiungi la finestra
+          dell'avatar come sorgente, premi "Avvia camera virtuale" e scegli
+          "OBS Virtual Camera" come webcam in Meet/Zoom/Teams.
+        </p>
+      </div>
+    </div>
+  );
+};
